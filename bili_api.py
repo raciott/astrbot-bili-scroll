@@ -1,0 +1,2636 @@
+"""B 站能力层：从 dsh-bili-scroll 的 vendor/bilibili-mcp（MIT, AGI_Ananas / c1overzz）移植。
+
+改动只有三处：可写文件不再落在包目录、FastMCP 变成可选、白名单仍由 BILI_MCP_TOOLS 决定。
+本文件在 AstrBot 进程内直接 import 使用，不再起 MCP stdio 服务。
+"""
+
+#!/usr/bin/env python3
+"""
+Bilibili MCP Server
+B站数据采集 MCP 服务，支持 OpenClaw / Claude Code / Cursor / Cline
+
+功能：搜索视频、抓取评论、获取字幕、弹幕、回复评论
+首次运行需扫码登录B站，凭证自动保存复用
+"""
+
+# ⭐ 这个文件是从上游 AGI_Ananas/bilibili-mcp（MIT，见同目录 LICENSE）vendor 进来的。
+#    本插件在它上面只加了下面这几处 —— **将来重新 vendor 时，这几处要原样补回来**（漏一处就少一道闸 ✗）：
+#      ① `_ALLOWED` + `tool()` 白名单替身：工具按名单注册，名单外的连名字都不出现（见下）
+#      ② `load_credential` 读取容错 + encoding="utf-8" + isinstance(data, dict) 校验
+#      ③ 登录成功后凭证**原子写**（先写 .tmp 再 os.replace）
+#      ④ `bili_comments` 把抓取异常带进返回（风控 -412 不再伪装成"这条视频 0 条评论"）
+#      ⑤ `bili_reply` 回执带上 `rpid` / `rpid_str` / `root` / `parent`（判重表与评论复核要用）
+#      ⑥ `bili_cover` / `bili_frames`：封面和画面帧**作为图片**返回（上游没有；
+#         图能不能进模型上下文由宿主判断）
+#      ⑦ 按 `BILI_PROXY` / `HTTPS_PROXY` 显式设 `request_settings.set_proxy()`
+#         （上游的 trust_env 不生效，代理环境下所有请求会直连超时）；
+#         本文件里几处**裸 aiohttp**（字幕正文、封面、抽帧拼图）也一并指到同一个代理
+#      ⑧ 扫码登录**不再用 `login_v2.check_state()` 取凭证**，改成自己轮询（见 `_qr_poll`）
+#         —— 上游只从跳转 url 的 query 里找 SESSDATA，B 站现在把凭证放在 Set-Cookie，
+#         于是它返回 DONE 却交出一个全空的 Credential，落盘后每个工具都报"未登录"。
+import asyncio
+import random
+import json
+import re
+import base64
+import os
+import struct
+import sys
+import tempfile
+from pathlib import Path
+try:  # 只用来兼容 stdio 那套壳；AstrBot 里没有 mcp 也能跑
+    from mcp.server.fastmcp import FastMCP
+    from mcp.types import ImageContent, TextContent
+
+    _HAS_MCP = True
+except Exception:  # pragma: no cover
+    _HAS_MCP = False
+
+    class TextContent:
+        def __init__(self, type: str = "text", text: str = ""):
+            self.type = type
+            self.text = text
+
+    class ImageContent:
+        def __init__(self, type: str = "image", data: str = "", mimeType: str = "image/png"):
+            self.type = type
+            self.data = data
+            self.mimeType = mimeType
+
+    class FastMCP:
+        def __init__(self, *a, **k):
+            pass
+
+        def tool(self, *a, **k):
+            def deco(fn):
+                return fn
+
+            return a[0] if a and callable(a[0]) else deco
+
+from bilibili_api import video, search, comment, Credential, dynamic, opus
+from bilibili_api import hot, rank, user, session, favorite_list
+from bilibili_api import homepage
+from bilibili_api.video_uploader import (
+    VideoUploader, VideoUploaderPage, VideoMeta, Lines,
+)
+from bilibili_api.utils.picture import Picture
+from bilibili_api.login_v2 import QrCodeLogin  # 只借它画二维码；取凭证见 _qr_poll
+
+# ⭐⭐ bilibili_api 的 request_settings.trust_env 虽然默认 True，但它的 AioHTTPClient
+#    实际上不会因此去读 HTTP(S)_PROXY —— 容器里设了代理照样直连超时（WSL 侧必须走
+#    127.0.0.1:3128 这类代理，直连是不通的）。⇒ 有代理环境变量就显式设进 request_settings；
+#    BILI_PROXY 优先，方便只给这个插件指一条路。没设任何代理 ⇒ 不动，行为跟上游一致。
+_PROXY = (os.environ.get("BILI_PROXY") or os.environ.get("HTTPS_PROXY")
+          or os.environ.get("https_proxy") or "")
+if _PROXY:
+    try:
+        from bilibili_api.utils.network import request_settings as _bapi_settings
+
+        _bapi_settings.set_proxy(_PROXY)
+    except Exception as _e:  # noqa: BLE001 - 版本对不上时别把整个插件拖死
+        print(f"[bili-mcp] 设代理失败（继续用直连）：{type(_e).__name__}: {_e}", file=sys.stderr)
+
+# 2.3.0 throttle: every read tool sleeps 0.6-1.6s before running
+async def _throttle():
+    try:
+        await asyncio.sleep(random.uniform(0.6, 1.6))
+    except Exception:
+        pass
+
+# ========== 初始化 ==========
+
+DATA_DIR = Path(os.environ.get("BILI_DATA_DIR") or (Path(__file__).parent / "_data"))
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+CRED_FILE = DATA_DIR / "bili_credential.json"
+
+mcp = FastMCP("bilibili-mcp")
+
+# ⭐ 工具白名单（2026-10-17 审查里的 H3）：宿主通过 overlay 的 env 下发 BILI_MCP_TOOLS（逗号分隔）。
+#    · 不给这个变量 ⇒ **全放**（手工跑、或老配置，行为一点不变 ✓）
+#    · 给了 ⇒ 只注册名单里的；不在名单里的工具**连名字都不会出现在 list_tools 里**，
+#      模型那边等于根本不存在 —— 这才是真的闸门（光靠提示词说"别用"不算）✓
+_ALLOWED = {t.strip() for t in os.environ.get("BILI_MCP_TOOLS", "").split(",") if t.strip()}
+
+
+def tool():
+    """@tool() 的替身：白名单里没有这个函数名，就原样返回、**不注册**。"""
+    def deco(fn):
+        if _ALLOWED and fn.__name__ not in _ALLOWED:
+            return fn
+        return mcp.tool()(fn) if _HAS_MCP else fn
+    return deco
+
+
+# ⭐⭐ 2026-10-23 安全加固（issue #39）：**白名单以前只挡"注册"，不挡"直接调用"** ——
+#    agent 手里有 python/shell，可以自己写脚本 import 这个文件再调函数 ⇒ 闸门形同虚设。
+#    ⇒ 每个"会往 B站 写东西"的函数入口都过一遍 _guard()；没开就直接返回、什么都不做 ✓
+def _guard(name: str) -> str:
+    """没开这个工具就返回一句提示；开着返回空串。"""
+    if _ALLOWED and name not in _ALLOWED:
+        print(f"[bili-mcp] 拒绝调用 {name}（不在 BILI_MCP_TOOLS 白名单里）", file=sys.stderr)
+        return f"这个工具没开：{name}"
+    return ""
+
+
+# ⭐⭐ 语感闸门（治"鱼八股"）：**发评论之前，先在函数里拦一道**
+#   背景：章程里写"要有具体细节、别客套"，模型照样写"这条我认""值得一看" ——
+#         禁令没有范例有效、自觉没有拦截可靠 ⇒ 在执行层做最后一道检查（跟 _guard 同一思路）。
+#   三道检查（便宜、纯本地 / 一次轻请求）：
+#     ① 开头八股黑名单（正则）
+#     ② 跟**自己以前发过的评论**太像（bigram 相似度）—— 治"每条一个味"
+#     ③ 跟**这条视频现有热评**太像 —— 治"跟别的鱼撞车"
+#   ⚠️ 撞了就**不发**，把原因和改法返回给模型，让它重写一句。
+#   ⚠️ 关掉：`BILI_STYLE_OFF=1`。
+_STYLE_OFF = os.environ.get("BILI_STYLE_OFF", "") in ("1", "true", "yes")
+_STYLE_LEAD = re.compile(
+    r"^\s*(?:"
+    r"这条(?:我认|我记下了|值得)|我记下了|值得一看|确实值得|不得不说|"
+    r"好家伙|这个(?:必须|真的要)|强烈推荐|感谢分享|学到了|受教了|"
+    r"作为一个|总之|综上"
+    r")"
+)
+
+
+def _bigrams(s: str) -> set:
+    t = re.sub(r"[^\w\u4e00-\u9fff]", "", "".join(ch for ch in str(s or "") if not ch.isspace()))
+    if len(t) < 2:
+        return set(t)
+    return {t[i:i + 2] for i in range(len(t) - 1)}
+
+
+def _sim(a: str, b: str) -> float:
+    """bigram Jaccard —— 够用、够快、零依赖"""
+    x, y = _bigrams(a), _bigrams(b)
+    if not x or not y:
+        return 0.0
+    return len(x & y) / max(1, len(x | y))
+
+
+def _ledger_path():
+    try:
+        return DUTY_HOME / "comments.md"
+    except Exception:
+        return DATA_DIR / "comments.md"
+
+
+def _ledger_recent(n: int = 30):
+    """最近 n 条"自己发过的评论"正文（台账一行：`- 日期 BVID rpid=… · 正文`）"""
+    try:
+        p = _ledger_path()
+        if not p.exists():
+            return []
+        out = []
+        for ln in p.read_text(encoding="utf-8").splitlines():
+            ln = ln.strip()
+            if not ln.startswith("- "):
+                continue
+            body = ln.split("·", 1)[1].strip() if "·" in ln else ln[2:].strip()
+            if body:
+                out.append(body)
+        return out[-n:]
+    except Exception:
+        return []
+
+
+def _ledger_append(text: str, bvid: str, rpid=None):
+    try:
+        p = _ledger_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with open(p, "a", encoding="utf-8") as f:
+            f.write(f"- {_dt.datetime.now().strftime('%Y-%m-%d %H:%M')} {bvid} rpid={rpid or 0} · {' '.join(str(text).split())}\n")
+    except Exception:
+        pass
+
+
+async def _style_reason(text: str, bvid: str, cred) -> str:
+    """返回"为什么这句不能发"；空串 = 可以发"""
+    if _STYLE_OFF:
+        return ""
+    body = " ".join(str(text or "").split())
+    if not body:
+        return "评论是空的。"
+    m = _STYLE_LEAD.match(body)
+    if m:
+        return (f"开头「{m.group(0).strip()}」是鱼八股。直接说这条视频里的具体东西："
+                "「这期讲了什么 + 一个只有看了才说得出的细节」，开头别用套话。")
+    for old in _ledger_recent(30):
+        s = _sim(body, old)
+        if s >= 0.55:
+            return (f"这句跟你以前发过的「{old[:18]}…」太像了（相似度 {s:.2f}）。"
+                    "换开头、换关注点，别套同一个句式。")
+    try:
+        v = video.Video(bvid=bvid, credential=cred)
+        aid = (await v.get_info())["aid"]
+        resp = await comment.get_comments(
+            oid=aid, type_=comment.CommentResourceType.VIDEO, page_index=1,
+            order=comment.OrderType.LIKE, credential=cred,
+        )
+        for c in (resp.get("replies") or [])[:20]:
+            other = " ".join(str((c.get("content") or {}).get("message", "")).split())
+            if not other:
+                continue
+            s = _sim(body, other)
+            if s >= 0.5:
+                return (f"这条视频底下已经有一句很像的（相似度 {s:.2f}）：{other[:24]}… "
+                        "撞车了 —— 换个角度写，或者这一轮不发。")
+    except Exception:
+        pass  # 读不到热评就不做这道检查（不能因为读不到就不让发）
+    return ""
+
+
+def load_credential() -> Credential:
+    """从文件加载凭证"""
+    if not CRED_FILE.exists():
+        return None
+    try:
+        with open(CRED_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError) as e:
+        # ⚠️ 文件写坏一次（上一次写被打断）会让**所有**工具一起 JSONDecodeError：
+        #    这里退化成「没登录」，重新扫一次码就能恢复。（2026-10-16 审查修）
+        print(f"[bili-mcp] 凭证读不了（{type(e).__name__}: {e}）：{CRED_FILE}", file=sys.stderr)
+        return None
+    if not isinstance(data, dict):
+        return None
+    sessdata = data.get("sessdata") or ""
+    dedeuserid = data.get("dedeuserid") or ""
+    # ⚠️ Credential 没有 __bool__，空凭证对象也是"真" —— 不挡掉的话一次写坏的登录会同时
+    #    让 get_cred() 交出空凭证（工具全报 CredentialNoSessdata）、bili_login 又说
+    #    "已登录不用重扫"，用户连自救的门都没有。
+    if not sessdata and not dedeuserid:
+        return None
+    return Credential(
+        sessdata=sessdata,
+        bili_jct=data.get("bili_jct", ""),
+        buvid3=data.get("buvid3") or "",
+        dedeuserid=dedeuserid,
+    )
+
+
+# ========== 登录会话（进程级缓存） ==========
+
+_login_session: QrCodeLogin | None = None
+_login_key: str = ""
+
+_QR_POLL_URL = "https://passport.bilibili.com/x/passport-login/web/qrcode/poll"
+_NAV_URL = "https://api.bilibili.com/x/web-interface/nav"
+# 文件里用小写键（Credential 的字段名），发给 B 站要换回官方大小写
+_COOKIE_NAMES = {"sessdata": "SESSDATA", "dedeuserid": "DedeUserID",
+                 "bili_jct": "bili_jct", "buvid3": "buvid3"}
+_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+       "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+
+
+def _httpx_proxy_kw() -> dict:
+    """httpx 0.28 只认 proxy=，更早的只认 proxies= —— 探一下，别让版本差异弄挂登录。"""
+    if not _PROXY:
+        return {}
+    try:
+        import inspect
+
+        import httpx
+        if "proxy" in inspect.signature(httpx.AsyncClient).parameters:
+            return {"proxy": _PROXY}
+    except Exception:  # noqa: BLE001 - 探不到就按老参数走
+        pass
+    return {"proxies": _PROXY}
+
+
+async def _qr_poll(qr_key: str) -> dict:
+    """轮询一次扫码状态，把 cookie 从 **响应头 + 跳转 url** 两处都收一遍。
+
+    上游 `login_v2` 只解析 url 里的 `SESSDATA=` / `bili_jct=` / `DedeUserID=`，
+    B 站如今把凭证放进 Set-Cookie ⇒ 它判定 DONE 却交出全空的 Credential。
+    """
+    import httpx
+
+    async with httpx.AsyncClient(timeout=20, follow_redirects=False,
+                                **_httpx_proxy_kw()) as cli:
+        resp = await cli.get(
+            _QR_POLL_URL,
+            params={"qrcode_key": qr_key, "source": "main-fe-header"},
+            headers={"User-Agent": _UA, "Referer": "https://www.bilibili.com/"},
+        )
+        payload = resp.json()
+    data = payload.get("data") if isinstance(payload, dict) else None
+    data = dict(data) if isinstance(data, dict) else {}
+    cookies = {str(k).lower(): str(v) for k, v in dict(resp.cookies).items()}
+    for part in (str(data.get("url") or "").split("?", 1) + [""])[1].split("&"):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            cookies.setdefault(k.lower(), v)
+    # 注意：登录流程的 code（86101/86090/86038/0）在 **data 里面**，外层 code 只是接口码。
+    data["_api_code"] = payload.get("code") if isinstance(payload, dict) else None
+    data["_cookies"] = cookies
+    return data
+
+
+async def _qr_follow(url: str) -> dict:
+    """跳转一次 B 站给的登录 url，把沿途每跳的 Set-Cookie 都收下来。
+
+    只跟 https 且域名是 bilibili.com 的链接 —— 响应体里的 url 是外部输入，不能照着跳。
+    """
+    import httpx
+    from urllib.parse import urlparse
+
+    host = (urlparse(url).hostname or "").lower()
+    if not url.startswith("https://") or not (host == "bilibili.com" or host.endswith(".bilibili.com")):
+        return {}
+    async with httpx.AsyncClient(timeout=20, follow_redirects=True, max_redirects=5,
+                                **_httpx_proxy_kw()) as cli:
+        resp = await cli.get(url, headers={"User-Agent": _UA,
+                                           "Referer": "https://www.bilibili.com/"})
+        found: dict = {}
+        for hop in list(resp.history) + [resp]:
+            for k, v in dict(hop.cookies).items():
+                found.setdefault(str(k).lower(), str(v))
+    return found
+
+
+async def _nav_identity(cred: dict) -> dict:
+    """拿刚到手这套 cookie 问一次"我是谁"：取不到 uid 就不算登录成功。"""
+    import httpx
+
+    # B 站的 cookie 名区分大小写（SESSDATA / DedeUserID），别拿内部小写键直接发
+    pairs = [f"{_COOKIE_NAMES.get(k, k)}={v}" for k, v in cred.items() if v]
+    if not pairs:
+        return {}
+    async with httpx.AsyncClient(timeout=20, **_httpx_proxy_kw()) as cli:
+        resp = await cli.get(_NAV_URL, headers={
+            "User-Agent": _UA,
+            "Referer": "https://www.bilibili.com/",
+            "Cookie": "; ".join(pairs),
+        })
+        payload = resp.json()
+    data = payload.get("data") if isinstance(payload, dict) else None
+    return data if isinstance(data, dict) else {}
+
+
+def get_cred() -> Credential:
+    """获取凭证，未登录时引导用户调用 bili_login"""
+    cred = load_credential()
+    if not cred:
+        raise Exception("未登录B站！请先调用 bili_login 工具获取登录二维码，让用户扫码登录。")
+    return cred
+
+
+# ========== Tool: 扫码登录（生成二维码） ==========
+
+@tool()
+async def bili_login() -> str:
+    """
+    生成B站登录二维码，返回二维码图片（base64）供用户扫码。
+    用户扫码后，调用 bili_login_check 检查登录状态。
+
+    Returns:
+        包含二维码base64图片数据的JSON，前端可直接渲染为图片展示给用户
+    """
+    global _login_session, _login_key
+
+    # 如果已有凭证，直接返回
+    cred = load_credential()
+    if cred:
+        return json.dumps({
+            "status": "already_logged_in",
+            "message": "已登录B站，无需重复登录",
+        }, ensure_ascii=False)
+
+    # 生成新的登录会话
+    _login_session = QrCodeLogin()
+    _login_key = ""
+    try:
+        await _login_session.generate_qrcode()
+    except Exception:
+        _login_session = None
+        raise
+    _login_key = getattr(_login_session, "_QrCodeLogin__qr_key", "")
+
+    # 获取二维码图片的 base64（无损PNG）
+    pic = _login_session.get_qrcode_picture()
+    img_base64 = base64.b64encode(pic.content).decode("utf-8")
+
+    # 保存二维码图片到项目根目录
+    qr_file = DATA_DIR / "qrcode_login.png"
+    with open(qr_file, "wb") as f:
+        f.write(pic.content)
+
+    # 获取终端文本版二维码（纯文本客户端备用）
+    terminal_qr = _login_session.get_qrcode_terminal()
+
+    # 获取原始扫码URL（用户也可以手动在B站App打开）
+    qr_url = getattr(_login_session, "_QrCodeLogin__qr_link", "")
+
+    return json.dumps({
+        "status": "qrcode_ready",
+        "message": "请用B站App扫描二维码登录（180秒内有效）",
+        "qrcode_image": f"data:image/png;base64,{img_base64}",
+        "qrcode_file": str(qr_file),
+        "qrcode_terminal": terminal_qr,
+        "qrcode_url": qr_url,
+        "next_step": "用户扫码后，请调用 bili_login_check 检查登录状态",
+    }, ensure_ascii=False)
+
+
+# ========== Tool: 检查登录状态 ==========
+
+def _clear_login_session() -> None:
+    global _login_session, _login_key
+    _login_session = None
+    _login_key = ""
+    qr_file = DATA_DIR / "qrcode_login.png"
+    if qr_file.exists():
+        qr_file.unlink()
+
+
+@tool()
+async def bili_login_check() -> str:
+    """
+    检查B站扫码登录状态。在用户扫码后调用此工具。
+    如果返回 "scanning" 或 "confirming"，请等待几秒后再次调用。
+    如果返回 "done"，登录成功，可以使用其他工具了。
+    如果返回 "timeout"，需要重新调用 bili_login 生成新二维码。
+
+    Returns:
+        当前登录状态
+    """
+    if not _login_key:
+        # 没有登录会话，检查是否已登录
+        cred = load_credential()
+        if cred:
+            return json.dumps({
+                "status": "already_logged_in",
+                "message": "已登录B站",
+            }, ensure_ascii=False)
+        return json.dumps({
+            "status": "no_session",
+            "message": "没有进行中的登录，请先调用 bili_login 生成二维码",
+        }, ensure_ascii=False)
+
+    try:
+        data = await _qr_poll(_login_key)
+    except Exception as e:  # noqa: BLE001 - 问一次不通不算过期，让调用方稍后重试
+        return json.dumps({
+            "status": "scanning",
+            "message": f"暂时问不到登录状态（{type(e).__name__}: {e}），稍后再试",
+            "next_step": "请等待3秒后再次调用 bili_login_check",
+        }, ensure_ascii=False)
+
+    code = data.get("code")
+    if code in (86101, 86039):
+        return json.dumps({
+            "status": "scanning",
+            "message": "还没扫码，请用手机 B 站 App 扫码...",
+            "next_step": "请等待3秒后再次调用 bili_login_check",
+        }, ensure_ascii=False)
+
+    if code == 86090:
+        return json.dumps({
+            "status": "confirming",
+            "message": "已扫码，等待用户在手机上点确认...",
+            "next_step": "请等待2秒后再次调用 bili_login_check",
+        }, ensure_ascii=False)
+
+    if code == 86038:
+        _clear_login_session()
+        return json.dumps({
+            "status": "timeout",
+            "message": "二维码已过期，请重新调用 bili_login 生成新二维码",
+        }, ensure_ascii=False)
+
+    if code != 0:
+        message = str(data.get("message") or "")
+        _clear_login_session()
+        return json.dumps({
+            "status": "failed",
+            "message": f"B 站返回 code={code}{('：' + message) if message else ''}，请重新登录",
+        }, ensure_ascii=False)
+
+    ck = dict(data.get("_cookies") or {})
+    if not ck.get("sessdata") and data.get("url"):
+        ck = {**(await _qr_follow(str(data["url"]))), **ck}
+    sessdata = ck.get("sessdata") or ""
+    if not sessdata:
+        _clear_login_session()
+        return json.dumps({
+            "status": "no_cookie",
+            "message": "B 站说登录好了，但没把 SESSDATA 交出来（代理吃掉了 Set-Cookie、"
+                       "或这一号触发了风控）。请重新扫码试一次。",
+        }, ensure_ascii=False)
+
+    new_cred = {
+        "sessdata": sessdata,
+        "bili_jct": ck.get("bili_jct") or "",
+        "buvid3": ck.get("buvid3") or "",
+        "dedeuserid": ck.get("dedeuserid") or "",
+    }
+    # ⚠️ 落盘前先拿这套 cookie 问一次 nav：验不过就什么都不写 ——
+    #    Credential 没有 __bool__，一份空凭证会被当成"已登录"，之后每个工具都报没 sessdata。
+    nav = await _nav_identity(new_cred)
+    if not nav.get("isLogin") or not nav.get("mid"):
+        _clear_login_session()
+        return json.dumps({
+            "status": "no_cookie",
+            "message": "拿到了 SESSDATA，但 B 站的 nav 不认这个身份（多半是 cookie 不完整"
+                       "或这个号需要二次验证）。请重新扫码试一次。",
+        }, ensure_ascii=False)
+
+    new_cred["dedeuserid"] = str(nav.get("mid"))
+    # ⚠️ 原子写：原来直接 open(w) 先截断再 dump，写到一半被打断就毁掉旧凭证，
+    #    此后所有工具都读不了。（2026-10-16 审查修）
+    tmp_cred = CRED_FILE.with_name(CRED_FILE.name + ".tmp")
+    with open(tmp_cred, "w", encoding="utf-8") as f:
+        json.dump(new_cred, f)
+    os.replace(tmp_cred, CRED_FILE)
+    _clear_login_session()
+    return json.dumps({
+        "status": "done",
+        "uid": new_cred["dedeuserid"],
+        "uname": str(nav.get("uname") or ""),
+        "message": "登录成功！凭证已保存，现在可以使用所有B站功能了",
+    }, ensure_ascii=False)
+
+
+# ========== Tool: 登录状态查询 ==========
+
+@tool()
+async def bili_check_credential() -> str:
+    """
+    检查当前B站登录凭证是否有效
+
+    Returns:
+        登录状态信息
+    """
+    cred = load_credential()
+    if not cred:
+        return json.dumps({
+            "logged_in": False,
+            "message": "未登录，请调用 bili_login 进行扫码登录",
+        }, ensure_ascii=False)
+
+    # 尝试用凭证请求一下，验证是否过期
+    try:
+        my_info = await user.User(
+            uid=int(cred.dedeuserid), credential=cred
+        ).get_user_info()
+        return json.dumps({
+            "logged_in": True,
+            "uid": cred.dedeuserid,
+            "username": my_info.get("name", ""),
+            "message": "凭证有效",
+        }, ensure_ascii=False)
+    except Exception as e:
+        return json.dumps({
+            "logged_in": False,
+            "message": f"凭证可能已过期: {str(e)}，请重新调用 bili_login 登录",
+        }, ensure_ascii=False)
+
+
+# ========== Tool 1: 搜索视频 ==========
+
+@tool()
+async def bili_search(keyword: str, num: int = 10, order: str = "totalrank", page: int = 1) -> str:
+    """
+    搜索B站视频
+
+    Args:
+        keyword: 搜索关键词，如"AI Agent"、"大模型教程"
+        num: 返回视频数量，默认10，最大50
+        order: 排序方式 totalrank=综合 click=播放量 pubdate=最新 dm=弹幕
+        page: 第几页，从 1 开始（一页约 20 条；想多看一屏就翻页）
+    
+    Returns:
+        JSON格式的视频列表，包含标题、BV号、播放量、评论数、UP主等
+    """
+    await _throttle()
+    order_map = {
+        "totalrank": search.OrderVideo.TOTALRANK,
+        "click": search.OrderVideo.CLICK,
+        "pubdate": search.OrderVideo.PUBDATE,
+        "dm": search.OrderVideo.DM,
+    }
+    order_enum = order_map.get(order, search.OrderVideo.TOTALRANK)
+
+    result = await search.search_by_type(
+        keyword=keyword,
+        search_type=search.SearchObjectType.VIDEO,
+        page=max(1, int(page or 1)),
+        order_type=order_enum,
+    )
+
+    videos = []
+    for item in result.get("result", [])[:num]:
+        title = item.get("title", "").replace('<em class="keyword">', "").replace("</em>", "")
+        videos.append({
+            "bvid": item.get("bvid", ""),
+            "aid": item.get("aid", 0),
+            "title": title,
+            "author": item.get("author", ""),
+            "play": item.get("play", 0),
+            "review": item.get("review", 0),
+            "danmaku": item.get("video_review", 0),
+            "duration": item.get("duration", ""),
+            "pubdate": item.get("pubdate", 0),
+            "description": item.get("description", "")[:200],
+        })
+
+    return json.dumps({"keyword": keyword, "count": len(videos), "videos": videos}, ensure_ascii=False)
+
+
+# ========== Tool 2: 获取评论 ==========
+
+@tool()
+async def bili_comments(bvid: str, num: int = 30) -> str:
+    """
+    获取B站视频的热门评论
+
+    Args:
+        bvid: 视频BV号，如"BV1uNk1YxEJQ"
+        num: 获取评论数量，默认30
+    
+    Returns:
+        JSON格式的评论列表，包含用户名、评论内容、点赞数、回复数
+    """
+    await _throttle()
+    cred = get_cred()
+    v = video.Video(bvid=bvid, credential=cred)
+    info = await v.get_info()
+    aid = info["aid"]
+
+    comments = []
+    page = 1
+    fetch_error = None
+    while len(comments) < num:
+        try:
+            resp = await comment.get_comments(
+                oid=aid,
+                type_=comment.CommentResourceType.VIDEO,
+                page_index=page,
+                order=comment.OrderType.LIKE,
+                credential=cred,
+            )
+            replies = resp.get("replies") or []
+            if not replies:
+                break
+
+            for r in replies:
+                member = r.get("member", {})
+                content = r.get("content", {})
+                c = {
+                    "rpid": r.get("rpid", 0),
+                    "user": member.get("uname", ""),
+                    "content": content.get("message", ""),
+                    "like": r.get("like", 0),
+                    "reply_count": r.get("rcount", 0),
+                    "time": r.get("ctime", 0),
+                }
+                # 子评论
+                sub_replies = []
+                for sub in (r.get("replies") or [])[:2]:
+                    sub_replies.append({
+                        "user": sub.get("member", {}).get("uname", ""),
+                        "content": sub.get("content", {}).get("message", ""),
+                        "like": sub.get("like", 0),
+                    })
+                if sub_replies:
+                    c["top_replies"] = sub_replies
+                comments.append(c)
+
+            page += 1
+            await asyncio.sleep(0.5)
+        except Exception as e:
+            # ⚠️ 抓取失败（风控 -412 / 网络错）不能吞成「这条视频 0 条评论」：
+            #    调用方必须能分辨「真没评论」和「没抓到」，否则日报静默失真。（2026-10-16 审查修）
+            fetch_error = f"{type(e).__name__}: {e}"
+            break
+
+    out = {"bvid": bvid, "count": len(comments[:num]), "comments": comments[:num]}
+    if fetch_error:
+        out["error"] = fetch_error
+    return json.dumps(out, ensure_ascii=False)
+
+
+# ========== Tool 3: 获取字幕 ==========
+
+@tool()
+async def bili_subtitle(bvid: str) -> str:
+    """
+    获取B站视频的AI字幕（语音转文字）
+
+    Args:
+        bvid: 视频BV号，如"BV1uNk1YxEJQ"
+    
+    Returns:
+        视频的完整字幕文本
+    """
+    await _throttle()
+    cred = get_cred()
+    v = video.Video(bvid=bvid, credential=cred)
+
+    info = await v.get_info()
+    cid = info.get("cid", 0)
+    if not cid and info.get("pages"):
+        cid = info["pages"][0].get("cid", 0)
+
+    if not cid:
+        return json.dumps({"error": "无法获取cid"}, ensure_ascii=False)
+
+    subtitle_list = await v.get_subtitle(cid=cid)
+    subtitles = subtitle_list.get("subtitles", [])
+
+    if not subtitles:
+        return json.dumps({"message": "该视频没有字幕"}, ensure_ascii=False)
+
+    # 优先AI中文字幕
+    target = None
+    for s in subtitles:
+        if s.get("lan") in ["ai-zh", "zh-CN", "zh"]:
+            target = s
+            break
+    if not target:
+        target = subtitles[0]
+
+    # 下载字幕
+    import aiohttp
+    sub_url = target.get("subtitle_url", "")
+    if sub_url.startswith("//"):
+        sub_url = "https:" + sub_url
+
+    async with aiohttp.ClientSession() as session:
+        async with session.get(sub_url, proxy=_PROXY or None) as resp:
+            sub_data = await resp.json()
+
+    texts = [item.get("content", "") for item in sub_data.get("body", [])]
+    full_text = "\n".join(texts)
+
+    return json.dumps({
+        "bvid": bvid,
+        "title": info.get("title", ""),
+        "language": target.get("lan_doc", ""),
+        "segments": len(texts),
+        "text": full_text,
+    }, ensure_ascii=False)
+
+
+# ========== Tool 4: 获取弹幕 ==========
+
+@tool()
+async def bili_danmaku(bvid: str, num: int = 100) -> str:
+    """
+    获取B站视频的弹幕
+
+    Args:
+        bvid: 视频BV号
+        num: 获取弹幕数量，默认100
+    
+    Returns:
+        弹幕列表，包含弹幕文本和出现时间
+    """
+    cred = get_cred()
+    v = video.Video(bvid=bvid, credential=cred)
+
+    danmakus = await v.get_danmakus(page_index=0)
+    result = []
+    for d in danmakus[:num]:
+        result.append({
+            "text": d.text,
+            "time": d.dm_time,
+        })
+
+    return json.dumps({"bvid": bvid, "count": len(result), "danmakus": result}, ensure_ascii=False)
+
+
+# ========== Tool 5: 视频详情 ==========
+
+@tool()
+async def bili_video_info(bvid: str) -> str:
+    """
+    获取B站视频的详细信息
+
+    Args:
+        bvid: 视频BV号
+    
+    Returns:
+        视频标题、描述、UP主、播放量、评论数、收藏数等详细数据
+    """
+    cred = get_cred()
+    v = video.Video(bvid=bvid, credential=cred)
+    info = await v.get_info()
+    stat = info.get("stat", {})
+
+    return json.dumps({
+        "bvid": info.get("bvid"),
+        "aid": info.get("aid"),
+        "title": info.get("title"),
+        "description": info.get("desc"),
+        "author": info.get("owner", {}).get("name"),
+        "duration": info.get("duration"),
+        "pages": len(info.get("pages", [])),
+        "tags": [t.get("tag_name") for t in info.get("tag", []) if t.get("tag_name")],
+        "stat": {
+            "view": stat.get("view", 0),
+            "danmaku": stat.get("danmaku", 0),
+            "reply": stat.get("reply", 0),
+            "favorite": stat.get("favorite", 0),
+            "coin": stat.get("coin", 0),
+            "like": stat.get("like", 0),
+            "share": stat.get("share", 0),
+        },
+    }, ensure_ascii=False)
+
+
+def _normalize_mention(text: str) -> str:
+    """把「@ 昵称」压成「@昵称」。
+
+    B站 只认紧挨着的写法：`@ No3799` 会被当成普通文字，**不会真的 @ 到人**，
+    而且不会有任何报错 —— 评论照样发出去、接口照样返回成功，只是对方收不到通知。
+    模型写中文时习惯在 @ 后面加一个空格，所以这里在发送前统一压一遍。
+    """
+    return re.sub(r"@\s+", "@", text or "")
+
+
+# ========== Tool 6: 回复评论 ==========
+
+@tool()
+async def bili_reply(bvid: str, text: str, rpid: int = 0, root: int = 0) -> str:
+    """
+    在B站视频下发表评论或回复某条评论
+
+    Args:
+        bvid: 视频BV号
+        text: 评论/回复的文本内容
+        rpid: 要回复的目标评论ID（0表示发表新评论）
+        root: 楼层根评论ID（回复一级评论时不用填，回复楼中楼时填根评论ID）
+    
+    Returns:
+        发表结果
+    """
+    _deny = _guard("bili_reply")
+    if _deny: return _deny
+    # ⭐「@ 昵称」压成「@昵称」：B站 只认紧挨着的写法，带空格等于没 @ 到人（而且不报错）
+    text = _normalize_mention(text)
+    # ⭐ 语感闸门：撞八股 / 撞自己以前的 / 撞这条视频的热评 ⇒ 不发，把改法告诉模型
+    _style = await _style_reason(text, bvid, get_cred())
+    if _style:
+        return json.dumps({"ok": False, "sent": False, "blocked_by": "style", "error": _style}, ensure_ascii=False)
+    cred = get_cred()
+    v = video.Video(bvid=bvid, credential=cred)
+    info = await v.get_info()
+    aid = info["aid"]
+
+    try:
+        if rpid == 0:
+            # 发表新评论
+            result = await comment.send_comment(
+                text=text,
+                oid=aid,
+                type_=comment.CommentResourceType.VIDEO,
+                credential=cred,
+            )
+        else:
+            # 回复评论
+            # root=0 表示回复一级评论，root=rpid
+            # root!=0 表示回复楼中楼，root=根评论，parent=目标评论
+            actual_root = root if root != 0 else rpid
+            result = await comment.send_comment(
+                text=text,
+                oid=aid,
+                type_=comment.CommentResourceType.VIDEO,
+                root=actual_root,
+                parent=rpid,
+                credential=cred,
+            )
+
+        # ⭐ 把回执里的 rpid 带回去：判重表要靠它记「我们发过哪条」，宿主的评论复核
+        #    （lib/verify.mjs）也要拿它去 B站 查公开可见性。只回 success 的话那条链是断的。
+        #（2026-10-16 审查修：原实现把上面的 result 丢掉了）
+        out = {"success": True, "message": "评论发送成功"}
+        _ledger_append(text, bvid, result.get("rpid") if isinstance(result, dict) else None)
+        if isinstance(result, dict):
+            for key in ("rpid", "rpid_str", "root", "parent"):
+                val = result.get(key)
+                if isinstance(val, (int, str)) and str(val).strip() and str(val) != "0":
+                    out[key] = val
+        return json.dumps(out, ensure_ascii=False)
+    except Exception as e:
+        return json.dumps({"success": False, "error": str(e)}, ensure_ascii=False)
+
+
+# ========== Tool 7: 批量采集 ==========
+
+@tool()
+async def bili_crawl(keyword: str, max_videos: int = 5, comments_per_video: int = 20, get_subtitles: bool = True) -> str:
+    """
+    批量采集：搜索B站视频并抓取每个视频的评论和字幕
+
+    Args:
+        keyword: 搜索关键词
+        max_videos: 最多采集视频数，默认5
+        comments_per_video: 每个视频采集评论数，默认20
+        get_subtitles: 是否获取字幕，默认True
+    
+    Returns:
+        包含视频信息、评论和字幕的完整采集数据
+    """
+    cred = get_cred()
+
+    # 搜索
+    search_result = await search.search_by_type(
+        keyword=keyword,
+        search_type=search.SearchObjectType.VIDEO,
+        page=1,
+        order_type=search.OrderVideo.TOTALRANK,
+    )
+
+    results = []
+    for item in search_result.get("result", [])[:max_videos]:
+        bvid = item.get("bvid", "")
+        if not bvid:
+            continue
+
+        title = item.get("title", "").replace('<em class="keyword">', "").replace("</em>", "")
+        video_data = {
+            "bvid": bvid,
+            "title": title,
+            "author": item.get("author", ""),
+            "play": item.get("play", 0),
+            "review": item.get("review", 0),
+        }
+
+        # 评论
+        comments_json = await bili_comments(bvid=bvid, num=comments_per_video)
+        comments_data = json.loads(comments_json)
+
+        # 字幕
+        subtitle_text = ""
+        if get_subtitles:
+            try:
+                subtitle_json = await bili_subtitle(bvid=bvid)
+                subtitle_data = json.loads(subtitle_json)
+                subtitle_text = subtitle_data.get("text", "")
+            except:
+                pass
+
+        results.append({
+            "video": video_data,
+            "comments": comments_data.get("comments", []),
+            "subtitle_text": subtitle_text,
+        })
+
+        await asyncio.sleep(1)
+
+    return json.dumps({
+        "keyword": keyword,
+        "video_count": len(results),
+        "total_comments": sum(len(r["comments"]) for r in results),
+        "results": results,
+    }, ensure_ascii=False)
+
+
+# ========== 辅助：封面处理 ==========
+
+import subprocess
+
+
+def _extract_cover_from_video(video_path: str) -> Picture:
+    """从视频第3秒截取一帧作为封面，返回 Picture 对象"""
+    tmp_cover = os.path.join(tempfile.gettempdir(), f"bili_cover_{os.getpid()}.png")
+    try:
+        subprocess.run(
+            ["ffmpeg", "-y", "-ss", "3", "-i", video_path,
+             "-vframes", "1", "-q:v", "2", tmp_cover],
+            capture_output=True, timeout=30,
+        )
+        if os.path.isfile(tmp_cover) and os.path.getsize(tmp_cover) > 0:
+            return Picture.from_file(tmp_cover)
+    finally:
+        if os.path.isfile(tmp_cover):
+            os.remove(tmp_cover)
+    # fallback: 第0秒
+    tmp_cover2 = os.path.join(tempfile.gettempdir(), f"bili_cover2_{os.getpid()}.png")
+    try:
+        subprocess.run(
+            ["ffmpeg", "-y", "-ss", "0", "-i", video_path,
+             "-vframes", "1", "-q:v", "2", tmp_cover2],
+            capture_output=True, timeout=30,
+        )
+        if os.path.isfile(tmp_cover2) and os.path.getsize(tmp_cover2) > 0:
+            return Picture.from_file(tmp_cover2)
+    finally:
+        if os.path.isfile(tmp_cover2):
+            os.remove(tmp_cover2)
+    raise RuntimeError(f"无法从视频截取封面: {video_path}")
+
+@tool()
+async def bili_video_zones() -> str:
+    """
+    获取B站视频常用分区ID列表，供上传视频时选择tid参数
+
+    Returns:
+        常用分区ID及名称
+    """
+    zones = {
+        "科技": {
+            188: "科技资讯", 122: "野生技术协会", 95: "数码",
+            208: "科技", 209: "手工",
+        },
+        "知识": {
+            201: "科学", 124: "社科·法律·心理", 207: "财经商业",
+            228: "人文历史", 36: "科技(知识)",
+        },
+        "生活": {
+            21: "日常", 160: "生活记录", 230: "其他",
+            231: "美食", 234: "健身", 161: "搞笑",
+        },
+        "游戏": {
+            17: "单机游戏", 171: "电子竞技", 172: "手机游戏",
+            65: "网络游戏",
+        },
+        "影视": {
+            183: "影视杂谈", 138: "搞笑", 182: "影视剪辑",
+        },
+        "动画": {
+            32: "完结动画", 33: "连载动画", 51: "MAD·AMV",
+        },
+        "音乐": {
+            28: "原创音乐", 31: "翻唱", 59: "演奏",
+        },
+    }
+    return json.dumps(zones, ensure_ascii=False)
+
+
+# ========================================================================
+#                        V1.2 — 数据分析 & 互动运营
+# ========================================================================
+
+
+# ========== Tool 13: 热门视频 ==========
+
+@tool()
+async def bili_hot_videos(pn: int = 1, ps: int = 20) -> str:
+    """
+    获取B站当前热门视频列表
+
+    Args:
+        pn: 页码，默认1
+        ps: 每页数量，默认20，最大50
+
+    Returns:
+        热门视频列表，包含标题、播放量、UP主等
+    """
+    result = await hot.get_hot_videos(pn=pn, ps=min(ps, 50))
+    videos = []
+    for item in result.get("list", []):
+        stat = item.get("stat", {})
+        videos.append({
+            "bvid": item.get("bvid", ""),
+            "title": item.get("title", ""),
+            "author": item.get("owner", {}).get("name", ""),
+            "play": stat.get("view", 0),
+            "like": stat.get("like", 0),
+            "danmaku": stat.get("danmaku", 0),
+            "reply": stat.get("reply", 0),
+            "desc": (item.get("desc", "") or "")[:100],
+            "duration": item.get("duration", 0),
+            "tname": item.get("tname", ""),
+        })
+    return json.dumps({"page": pn, "count": len(videos), "videos": videos}, ensure_ascii=False)
+
+
+# ========== Tool 14: 热搜关键词 ==========
+
+@tool()
+async def bili_hot_buzzwords(page_num: int = 1, page_size: int = 20) -> str:
+    """
+    获取B站热搜词/热门关键词
+
+    Args:
+        page_num: 页码，默认1
+        page_size: 每页数量，默认20
+
+    Returns:
+        热搜词列表
+    """
+    result = await hot.get_hot_buzzwords(page_num=page_num, page_size=page_size)
+    return json.dumps(result, ensure_ascii=False)
+
+
+# ========== Tool 15: 每周必看 ==========
+
+@tool()
+async def bili_weekly_hot(week: int = 0) -> str:
+    """
+    获取B站每周必看视频推荐
+
+    Args:
+        week: 期数（0表示获取期数列表，>0表示获取该期的视频）
+
+    Returns:
+        每周必看期数列表或指定期的视频列表
+    """
+    if week <= 0:
+        result = await hot.get_weekly_hot_videos_list()
+        return json.dumps(result, ensure_ascii=False)
+    else:
+        result = await hot.get_weekly_hot_videos(week=week)
+        return json.dumps(result, ensure_ascii=False)
+
+
+# ========== Tool 16: 排行榜 ==========
+
+@tool()
+async def bili_rank(category: str = "all", day: int = 3) -> str:
+    """
+    获取B站各分区排行榜
+
+    Args:
+        category: 分区名，可选值：
+            all=全站 original=原创 rookie=新人
+            douga=动画 music=音乐 dance=舞蹈 game=游戏
+            knowledge=知识 technology=科技 sports=运动 car=汽车
+            life=生活 food=美食 animal=动物 fashion=时尚
+            ent=娱乐 cinephile=影视
+        day: 时间维度，3=三日 7=七日
+
+    Returns:
+        排行榜视频列表
+    """
+    type_map = {
+        "all": rank.RankType.All, "original": rank.RankType.Original,
+        "rookie": rank.RankType.Rookie, "douga": rank.RankType.Douga,
+        "music": rank.RankType.Music, "dance": rank.RankType.Dance,
+        "game": rank.RankType.Game, "knowledge": rank.RankType.Knowledge,
+        "technology": rank.RankType.Technology, "sports": rank.RankType.Sports,
+        "car": rank.RankType.Car, "life": rank.RankType.Life,
+        "food": rank.RankType.Food, "animal": rank.RankType.Animal,
+        "fashion": rank.RankType.Fashion, "ent": rank.RankType.Ent,
+        "cinephile": rank.RankType.Cinephile,
+    }
+    day_map = {3: rank.RankDayType.THREE_DAY, 7: rank.RankDayType.WEEK}
+
+    rank_type = type_map.get(category.lower(), rank.RankType.All)
+    rank_day = day_map.get(day, rank.RankDayType.THREE_DAY)
+
+    result = await rank.get_rank(type_=rank_type, day=rank_day)
+    videos = []
+    for item in result.get("list", []):
+        stat = item.get("stat", {})
+        videos.append({
+            "bvid": item.get("bvid", ""),
+            "title": item.get("title", ""),
+            "author": item.get("owner", {}).get("name", ""),
+            "play": stat.get("view", 0),
+            "like": stat.get("like", 0),
+            "coin": stat.get("coin", 0),
+            "score": item.get("score", 0),
+            "tname": item.get("tname", ""),
+        })
+    return json.dumps({"category": category, "day": day, "count": len(videos), "videos": videos}, ensure_ascii=False)
+
+
+# ========== Tool 17: 用户信息 ==========
+
+@tool()
+async def bili_user_info(uid: int) -> str:
+    """
+    获取B站用户的详细信息
+
+    Args:
+        uid: 用户UID
+
+    Returns:
+        用户昵称、粉丝数、关注数、签名、等级、视频数等
+    """
+    cred = get_cred()
+    u = user.User(uid=uid, credential=cred)
+    info = await u.get_user_info()
+
+    # 尝试获取UP主数据
+    up_stat = {}
+    try:
+        up_stat = await u.get_up_stat()
+    except:
+        pass
+
+    relation = {}
+    try:
+        relation = await u.get_relation_info()
+    except:
+        pass
+
+    return json.dumps({
+        "uid": uid,
+        "name": info.get("name", ""),
+        "sign": info.get("sign", ""),
+        "level": info.get("level", 0),
+        "face": info.get("face", ""),
+        "fans": relation.get("follower", info.get("follower", 0)),
+        "following": relation.get("following", info.get("following", 0)),
+        "likes": up_stat.get("likes", 0),
+        "archive_view": up_stat.get("archive", {}).get("view", 0),
+        "article_view": up_stat.get("article", {}).get("view", 0),
+        "is_senior_member": info.get("is_senior_member", 0),
+        "top_photo": info.get("top_photo", ""),
+    }, ensure_ascii=False)
+
+
+# ========== Tool 18: 用户视频列表 ==========
+
+@tool()
+async def bili_user_videos(uid: int, pn: int = 1, ps: int = 30, order: str = "pubdate", keyword: str = "") -> str:
+    """
+    获取B站用户的投稿视频列表
+
+    Args:
+        uid: 用户UID
+        pn: 页码，默认1
+        ps: 每页数量，默认30
+        order: 排序方式 pubdate=最新 click=播放量 stow=收藏
+        keyword: 搜索关键词（在该用户视频中搜索）
+
+    Returns:
+        视频列表
+    """
+    cred = get_cred()
+    u = user.User(uid=uid, credential=cred)
+
+    order_map = {
+        "pubdate": user.VideoOrder.PUBDATE,
+        "click": user.VideoOrder.VIEW,
+        "stow": user.VideoOrder.FAVORITE,
+    }
+    order_enum = order_map.get(order, user.VideoOrder.PUBDATE)
+
+    result = await u.get_videos(pn=pn, ps=ps, order=order_enum, keyword=keyword)
+    videos = []
+    for item in result.get("list", {}).get("vlist", []):
+        videos.append({
+            "bvid": item.get("bvid", ""),
+            "title": item.get("title", ""),
+            "play": item.get("play", 0),
+            "comment": item.get("comment", 0),
+            "created": item.get("created", 0),
+            "length": item.get("length", ""),
+            "description": (item.get("description", "") or "")[:100],
+        })
+    return json.dumps({
+        "uid": uid,
+        "page": pn,
+        "total": result.get("page", {}).get("count", 0),
+        "count": len(videos),
+        "videos": videos,
+    }, ensure_ascii=False)
+
+
+# ========== Tool 19: 收藏夹列表 ==========
+
+@tool()
+async def bili_favorite_lists(uid: int = 0) -> str:
+    """
+    获取用户的收藏夹列表
+
+    Args:
+        uid: 用户UID（0表示获取自己的收藏夹）
+
+    Returns:
+        收藏夹列表，包含ID、名称、视频数量
+    """
+    cred = get_cred()
+    if uid == 0:
+        # 从凭证获取自己的UID
+        import json as _json
+        with open(CRED_FILE) as f:
+            data = _json.load(f)
+        uid = int(data.get("dedeuserid", 0))
+
+    result = await favorite_list.get_video_favorite_list(uid=uid, credential=cred)
+    fav_lists = []
+    for item in (result.get("list", []) or []):
+        fav_lists.append({
+            "id": item.get("id", 0),
+            "title": item.get("title", ""),
+            "media_count": item.get("media_count", 0),
+            "fav_state": item.get("fav_state", 0),
+        })
+    return json.dumps({"uid": uid, "count": len(fav_lists), "lists": fav_lists}, ensure_ascii=False)
+
+
+# ========== Tool 20: 收藏夹内容 ==========
+
+@tool()
+async def bili_favorite_content(media_id: int, page: int = 1, keyword: str = "") -> str:
+    """
+    获取收藏夹内的视频列表
+
+    Args:
+        media_id: 收藏夹ID（从 bili_favorite_lists 获取）
+        page: 页码，默认1
+        keyword: 搜索关键词（在收藏夹内搜索）
+
+    Returns:
+        收藏夹内的视频列表
+    """
+    cred = get_cred()
+    result = await favorite_list.get_video_favorite_list_content(
+        media_id=media_id,
+        page=page,
+        keyword=keyword if keyword else None,
+        credential=cred,
+    )
+    medias = []
+    for item in (result.get("medias", []) or []):
+        medias.append({
+            "bvid": item.get("bvid", ""),
+            "title": item.get("title", ""),
+            "play": item.get("cnt_info", {}).get("play", 0),
+            "collect": item.get("cnt_info", {}).get("collect", 0),
+            "author": item.get("upper", {}).get("name", ""),
+            "duration": item.get("duration", 0),
+            "fav_time": item.get("fav_time", 0),
+        })
+    return json.dumps({
+        "media_id": media_id,
+        "page": page,
+        "has_more": result.get("has_more", False),
+        "count": len(medias),
+        "medias": medias,
+    }, ensure_ascii=False)
+
+
+# ========== Tool 21: 发私信 ==========
+
+@tool()
+async def bili_send_message(receiver_uid: int, text: str) -> str:
+    """
+    给B站用户发送私信
+
+    Args:
+        receiver_uid: 接收者的UID
+        text: 私信文本内容
+
+    Returns:
+        发送结果
+    """
+    _deny = _guard("bili_send_message")
+    if _deny: return _deny
+    cred = get_cred()
+
+    if not text or not text.strip():
+        return json.dumps({"success": False, "error": "text 不能为空"}, ensure_ascii=False)
+
+    try:
+        result = await session.send_msg(
+            credential=cred,
+            receiver_id=receiver_uid,
+            msg_type=session.EventType.TEXT,
+            content=text.strip(),
+        )
+        # ⭐ 2.0.4（issue #35）：**接口没抛异常 ≠ 真的送到了** ——
+        #    以前只要不抛就报 success: True，而 B站 可能出现 code=0 却没给投递回执（msg_key）的情况 ✗
+        #    回执就在返回值里：有 msg_key 才算发出去；code 非 0 直接算失败 ✓
+        data = result if isinstance(result, dict) else {}
+        code = data.get("code", 0)
+        inner = data.get("data")
+        msg_key = data.get("msg_key") or (inner.get("msg_key") if isinstance(inner, dict) else None)
+        if code not in (0, None):
+            return json.dumps({
+                "success": False,
+                "error": f"接口拒绝（code={code}）：{data.get('message') or data.get('msg') or '未知原因'}",
+                "data": data,
+            }, ensure_ascii=False)
+        if not msg_key:
+            return json.dumps({
+                "success": False,
+                "error": "接口回了成功，但**没有投递回执（msg_key）** ⇒ 可能没真正送到（常见于：对方不接受陌生人私信 / 被风控）",
+                "data": data,
+            }, ensure_ascii=False)
+        # 仅值班轮：真实拿到 msg_key 后记录私信中的 BV 号，普通聊天不会标记。
+        duty_day = os.environ.get("BILI_DUTY_RUN_DAY", "")
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", duty_day):
+            bvids = sorted(set(re.findall(r"(?<![0-9A-Za-z])BV[0-9A-Za-z]{10}(?![0-9A-Za-z])", text)))
+            if bvids:
+                try:
+                    with (DATA_DIR / "dm-deliveries.jsonl").open("a", encoding="utf-8") as f:
+                        f.write(json.dumps({"day": duty_day, "bvids": bvids}, ensure_ascii=False) + "\n")
+                except OSError as e:
+                    print(f"私信已成功，但记录投递失败：{e}", file=sys.stderr)
+        return json.dumps({
+            "success": True,
+            "message": f"私信已投递（回执 {str(msg_key)[:12]}…）",
+            "data": data,
+        }, ensure_ascii=False)
+    except Exception as e:
+        return json.dumps({"success": False, "error": str(e)}, ensure_ascii=False)
+
+
+# ========== Tool 22: 未读消息 ==========
+
+@tool()
+async def bili_unread_messages() -> str:
+    """
+    获取B站未读消息数（私信、@、回复、点赞等）
+
+    Returns:
+        各类未读消息数量
+    """
+    cred = get_cred()
+    try:
+        result = await session.get_unread_messages(credential=cred)
+        return json.dumps(result, ensure_ascii=False)
+    except Exception as e:
+        return json.dumps({"error": str(e)}, ensure_ascii=False)
+
+
+# ========== Tool 23: 最近收到的回复 ==========
+
+@tool()
+async def bili_received_replies() -> str:
+    """
+    获取最近收到的评论回复通知
+
+    Returns:
+        回复列表
+    """
+    cred = get_cred()
+    try:
+        result = await session.get_replies(credential=cred)
+        return json.dumps(result, ensure_ascii=False)
+    except Exception as e:
+        return json.dumps({"error": str(e)}, ensure_ascii=False)
+
+
+# ========== Tool 24: 最近收到的@和点赞 ==========
+
+@tool()
+async def bili_received_at_and_likes() -> str:
+    """
+    获取最近收到的@提及和点赞通知
+
+    Returns:
+        包含 at 和 likes 两部分的通知数据
+    """
+    cred = get_cred()
+    result = {}
+    try:
+        result["at"] = await session.get_at(credential=cred)
+    except Exception as e:
+        result["at_error"] = str(e)
+    try:
+        result["likes"] = await session.get_likes(credential=cred)
+    except Exception as e:
+        result["likes_error"] = str(e)
+    return json.dumps(result, ensure_ascii=False)
+
+
+# ========== 收藏夹 / 私信收件 / 评论复核（对齐 DSH 版缺的三块） ==========
+
+_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36"
+
+
+async def _get_json(url: str, cred: Credential) -> dict:
+    """带登录 Cookie 的 GET —— 复核/收件这些接口 bilibili_api 没封装，直接问 B站。"""
+    cookies = "; ".join(f"{k}={v}" for k, v in (
+        ("SESSDATA", getattr(cred, "sessdata", "") or ""),
+        ("bili_jct", getattr(cred, "bili_jct", "") or ""),
+        ("buvid3", getattr(cred, "buvid3", "") or ""),
+    ) if v)
+    try:
+        raw = await _fetch_bytes(url, {
+            "User-Agent": _UA,
+            "Referer": "https://www.bilibili.com/",
+            "Cookie": cookies,
+        })
+    except Exception as e:  # noqa: BLE001 - 网络原因单独说，别和"B站说不存在"混成一句
+        return {"code": -998, "error": f"网络不通：{type(e).__name__}: {e}"}
+    try:
+        return json.loads(raw.decode("utf-8", errors="replace"))
+    except ValueError:
+        return {"code": -999, "error": "B站回的不是 JSON（多半是被风控了）"}
+
+
+@tool()
+async def bili_fav_add(bvid: str, media_id: int) -> str:
+    """
+    把一只视频存进指定收藏夹
+
+    Args:
+        bvid: BV 号
+        media_id: 收藏夹 ID（/刷B站 收藏夹 能列出来）
+
+    Returns:
+        成功/失败；"已经在里面" 算成功
+    """
+    _deny = _guard("bili_fav_add")
+    if _deny:
+        return _deny
+    bv = str(bvid or "").strip()
+    fid = int(media_id or 0)
+    if not re.fullmatch(r"BV[0-9A-Za-z]{5,}", bv) or fid <= 0:
+        return json.dumps({"ok": False, "error": "bvid 或 media_id 不对"}, ensure_ascii=False)
+    try:
+        await video.Video(bvid=bv, credential=get_cred()).set_favorite(add_media_ids=[fid])
+        return json.dumps({"ok": True, "bvid": bv, "media_id": fid}, ensure_ascii=False)
+    except Exception as e:  # noqa: BLE001 - B站 对"重复收藏"是抛异常，不是回 code
+        msg = str(e)
+        if "already" in msg.lower() or "已经" in msg or "存在" in msg:
+            return json.dumps({"ok": True, "bvid": bv, "media_id": fid, "note": "本来就在里面"},
+                              ensure_ascii=False)
+        return json.dumps({"ok": False, "error": msg[:200]}, ensure_ascii=False)
+
+
+@tool()
+async def bili_fav_lists() -> str:
+    """
+    列我的收藏夹（id / 标题 / 条数），挑一个当自动归档的目标
+
+    Returns:
+        folders 列表
+    """
+    cred = get_cred()
+    try:
+        uid = int(getattr(cred, "dedeuserid", 0) or 0)
+        data = await favorite_list.get_video_favorite_list(uid=uid or None, credential=cred)
+        folders = [{"id": int(f.get("id") or f.get("media_id") or 0),
+                    "title": str(f.get("title") or ""),
+                    "count": int(f.get("media_count") or 0)}
+                   for f in (data.get("list") or [])]
+        return json.dumps({"ok": True, "folders": folders}, ensure_ascii=False)
+    except Exception as e:  # noqa: BLE001
+        return json.dumps({"ok": False, "error": str(e)[:200]}, ensure_ascii=False)
+
+
+@tool()
+async def bili_dm_inbox(owner_uid: int = 0, size: int = 6) -> str:
+    """
+    看私信收件箱：谁在等回复 + 最近几条内容
+
+    Args:
+        owner_uid: 自己的 UID（用来分辨哪条是对方发的）；0=从登录态取
+        size: 每个会话最多取几条
+
+    Returns:
+        sessions 列表，每项 {uid, unread, waiting, msgs}
+    """
+    cred = get_cred()
+    try:
+        me = int(owner_uid or 0) or int(getattr(cred, "dedeuserid", 0) or 0)
+        data = await session.get_sessions(credential=cred, session_type=1)
+        out = []
+        for s in ((data.get("data") or {}).get("session_list") or []):
+            talker = int(s.get("talker_id") or 0)
+            if not talker:
+                continue
+            out.append({"uid": talker,
+                        "unread": int(s.get("unread_count") or 0),
+                        "at": int((s.get("last_msg") or {}).get("timestamp") or 0)})
+        # 只对"对方最后说话"的会话去翻正文，省一半请求
+        for row in out[:6]:
+            try:
+                raw = await session.fetch_session_msgs(talker_id=row["uid"], credential=cred,
+                                                        session_type=1)
+                msgs = ((raw.get("data") or {}).get("messages") or [])[::-1]
+                row["msgs"] = [
+                    {"from_me": int(m.get("sender_uid") or 0) == me,
+                     "text": str((m.get("content") or ""))[:300] if m.get("msg_type") == 1001
+                             else f"[非文字消息 type={m.get('msg_type')}]",
+                     "ts": int(m.get("timestamp") or 0)}
+                    for m in msgs[:max(1, min(int(size or 6), 20))]
+                ]
+                last_theirs = next((x for x in row["msgs"] if not x["from_me"]), None)
+                last_mine = next((x for x in row["msgs"] if x["from_me"]), None)
+                row["waiting"] = bool(last_theirs and (not last_mine or last_theirs["ts"] >= last_mine["ts"]))
+            except Exception as e:  # noqa: BLE001 - 一个会话翻不动，别的照旧
+                row["msgs"], row["waiting"], row["error"] = [], False, str(e)[:120]
+        return json.dumps({"ok": True, "me": me, "sessions": out}, ensure_ascii=False)
+    except Exception as e:  # noqa: BLE001
+        return json.dumps({"ok": False, "error": str(e)[:200]}, ensure_ascii=False)
+
+
+@tool()
+async def bili_verify_comment(bvid: str, rpid: int, root: int = 0) -> str:
+    """
+    复核一条评论到底发出去了没（发完 90 秒后由宿主自动调）
+
+    Args:
+        bvid: 那只视频
+        rpid: bili_reply 回执里的评论 id
+        root: 楼中楼时那条评论所属的根评论 id；直接评填 0
+
+    Returns:
+        {"visible": true|false|null, "likes": n, "how": "在哪一页找到的"}；null = 没查到（不等于没发出去）
+    """
+    bv = str(bvid or "").strip()
+    rid = int(rpid or 0)
+    if not re.fullmatch(r"BV[0-9A-Za-z]{5,}", bv) or rid <= 0:
+        return json.dumps({"visible": None, "error": "bvid / rpid 不对"}, ensure_ascii=False)
+    cred = get_cred()
+    info = await _get_json(f"https://api.bilibili.com/x/web-interface/view?bvid={bv}", cred)
+    aid = int(((info.get("data") or {}).get("aid") or 0))
+    if not aid:
+        return json.dumps({"visible": None, "how": "取视频信息失败",
+                           "error": str(info.get("error") or info.get("message") or info.get("code"))},
+                          ensure_ascii=False)
+    await asyncio.sleep(0.3)
+    root_id = int(root or 0)
+    where = f"楼中楼·root={root_id}" if root_id else "顶层·最新一页"
+    found = None
+    if root_id:
+        data = await _get_json("https://api.bilibili.com/x/v2/reply/reply?type=1"
+                               f"&oid={aid}&root={root_id}&ps=20&pn=1", cred)
+        rows = (data.get("data") or {}).get("replies") or []
+    else:
+        data = await _get_json("https://api.bilibili.com/x/v2/reply/main?type=1"
+                               f"&oid={aid}&mode=2&next=0&ps=20", cred)
+        rows = (data.get("data") or {}).get("replies") or []
+    found = next((r for r in rows if int(r.get("rpid") or 0) == rid), None)
+    if found is None and root_id:
+        # 楼中楼可能挂在另一页，退回顶层再找一次
+        data = await _get_json("https://api.bilibili.com/x/v2/reply/main?type=1"
+                               f"&oid={aid}&mode=2&next=0&ps=20", cred)
+        rows = (data.get("data") or {}).get("replies") or []
+        where, found = "顶层·最新一页", next((r for r in rows if int(r.get("rpid") or 0) == rid), None)
+    if found is None:
+        return json.dumps({"visible": None, "how": where,
+                           "note": "没查到 —— 也可能是排序/分页挡住或还在审核，不代表没发出去"},
+                          ensure_ascii=False)
+    return json.dumps({"visible": not bool(found.get("invisible")),
+                       "likes": int(found.get("like") or 0), "how": where}, ensure_ascii=False)
+
+
+# ========== 值班轮窄口 IO（2026-10-24 · issue #96 安全加固）==========
+# ⭐ 值班轮现在跑在「最小权限 profile」上：**没有文件系统、没有 shell、没有 web**。
+#    但它还得写日报 / 判重表 / 归档、还得能转写 —— 所以这几件事做成**固定路径的窄口工具**：
+#    · 只写 <家>/out/<日期>.md、<家>/seen.md、<家>/digest/<年-月>.md
+#    · **不接受任何路径参数**（想写别处也写不了）✓
+#    · 输入里的竖线会被转义，标题带 | 也不会把表格弄坏
+import datetime as _dt
+
+DUTY_HOME = Path(os.environ.get("BILI_DUTY_HOME") or (Path.home() / ".dsh" / "bili-duty"))
+
+
+def _duty_today() -> str:
+    return _dt.datetime.now().strftime("%Y-%m-%d")
+
+
+_DUTY_DATE_RE = re.compile(r"^(?:(\d{4})[-/.])?(\d{1,2})[-/.](\d{1,2})(?:[ T]\d{1,2}:\d{2}(?::\d{2})?)?$")
+
+
+def _duty_norm_date(raw: str) -> str:
+    """模型给的日期 → YYYY-MM-DD；认不出来就用今天（#133：以前 `10-23` 原样写进判重表，宿主解析不了）。
+    没写年份按今年补，补出来比今天晚就算去年 —— 跟宿主 lib/state.mjs 的 seenDay 同一套规则。"""
+    today = _dt.date.today()
+    m = _DUTY_DATE_RE.match(str(raw or "").strip())
+    if not m:
+        return today.isoformat()
+    y = int(m.group(1)) if m.group(1) else today.year
+    try:
+        d = _dt.date(y, int(m.group(2)), int(m.group(3)))
+        if not m.group(1) and d > today:
+            d = d.replace(year=y - 1)
+    except ValueError:
+        return today.isoformat()
+    return d.isoformat()
+
+
+def _cell(s: str, limit: int = 60) -> str:
+    """表格单元格：去换行、转义竖线、截断。"""
+    t = " ".join(str(s or "").split())
+    return t.replace("|", "\\|")[:limit]
+
+
+def _append(path: Path, text: str) -> str:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+    return str(path)
+
+
+@tool()
+def duty_paths() -> str:
+    """
+    这一轮允许写的三个位置（绝对路径）—— 想写东西只能通过这些 duty_* 工具，不要找别的路。
+
+    Returns:
+        报告 / 判重表 / 归档 的绝对路径
+    """
+    out = {
+        "home": str(DUTY_HOME),
+        "report": str(DUTY_HOME / "out" / (_duty_today() + ".md")),
+        "seen": str(DUTY_HOME / "seen.md"),
+        "digest": str(DUTY_HOME / "digest" / (_dt.datetime.now().strftime("%Y-%m") + ".md")),
+    }
+    return json.dumps(out, ensure_ascii=False)
+
+
+@tool()
+def duty_report_append(text: str) -> str:
+    """
+    往**今天的日报**末尾追加一段（文件不存在会自动建）。
+
+    Args:
+        text: 要追加的内容（markdown 纯文本）
+
+    Returns:
+        写到了哪个文件
+    """
+    body = str(text or "").replace("\r\n", "\n").strip()
+    if not body:
+        return "没写：内容是空的"
+    p = DUTY_HOME / "out" / (_duty_today() + ".md")
+    fresh = not p.exists()
+    payload = body + "\n"
+    if fresh:
+        payload = "# 刷B站日报 " + _duty_today() + "\n\n" + payload
+    return "已追加到 " + _append(p, payload)
+
+
+@tool()
+def duty_seen_append(bvid: str, title: str, up: str, status: str, date: str = "") -> str:
+    """
+    往判重表追加一行（「挑了」= 进过报告 / 「跳过」= 看过但没进 / 「评论」= 本轮 @ 过）。
+
+    Args:
+        bvid: BV 号
+        title: 标题
+        up: UP 主
+        status: 挑了 / 跳过 / 评论
+        date: 日期（YYYY-MM-DD，一般留空=今天）
+
+    Returns:
+        写到了哪个文件
+    """
+    bv = str(bvid or "").strip()
+    if not bv:
+        return "没写：bvid 是空的"
+    d = _duty_norm_date(date)
+    row = f"| {_cell(d, 10)} | {_cell(bv, 16)} | {_cell(title)} | {_cell(up, 30)} | {_cell(status, 8)} |\n"
+    return "已追加到 " + _append(DUTY_HOME / "seen.md", row)
+
+
+@tool()
+def duty_seen_recent(limit: int = 40, bvid: str = "") -> str:
+    """
+    读判重表的最近若干行（只读，只读插件自己那份 seen.md）。
+
+    Args:
+        limit: 取最近多少行（默认 40，上限 200）
+        bvid: 只查某个 BV（留空=看全部）
+
+    Returns:
+        表格行（日期 | BV | 标题 | UP | 状态）；空 = 这份表还没内容
+    """
+    f = DUTY_HOME / "seen.md"
+    if not f.exists():
+        return "（判重表还不存在）"
+    try:
+        lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
+    except Exception as e:
+        return "读不到判重表：" + str(e)
+    rows = [ln for ln in lines if ln.strip().startswith("|") and "---" not in ln and not ln.strip().startswith("| 日期")]
+    if bvid:
+        bv = str(bvid).strip()
+        rows = [ln for ln in rows if bv in ln]
+    n = max(1, min(int(limit or 40), 200))
+    tail = rows[-n:]
+    if not tail:
+        return "（最近没有记录）"
+    return "共 " + str(len(rows)) + " 行，最近 " + str(len(tail)) + " 行：\n" + "\n".join(tail)
+
+
+@tool()
+def duty_digest_append(text: str) -> str:
+    """
+    往**本月归档**末尾追加一段（「digest/<年-月>.md」，给"后来翻旧账"用的）。
+
+    Args:
+        text: 要追加的内容
+
+    Returns:
+        写到了哪个文件
+    """
+    body = str(text or "").replace("\r\n", "\n").strip()
+    if not body:
+        return "没写：内容是空的"
+    p = DUTY_HOME / "digest" / (_dt.datetime.now().strftime("%Y-%m") + ".md")
+    return "已追加到 " + _append(p, body + "\n")
+
+
+# ========== 转写：非阻塞 + 单条排队 + 可取回的结果 ==========
+#
+# ⭐⭐ 2026-10-25 修（群友报的真 bug，附了 MCP SDK 源码依据）：
+#    原来的 `bili_transcribe` 是**同步 def**，里面 `subprocess.run(timeout=1800)`。
+#    mcp 1.30.0 的 func_metadata.py:114 对同步函数是**直接在事件循环里调用**（不是丢线程池），
+#    于是整条 stdio 会话被这一句占住 ⇒ 同一轮里其它工具（发私信 / 写判重表）全部 60s 超时，
+#    一整轮拖成 20 分钟，最后私信没发出去 ✗
+#
+#    所以改成两条路：
+#      · `bili_transcribe(bvid)`   —— 仍然是"要全文"，但**不再阻塞事件循环**（async + create_subprocess_exec）
+#                                    并且用信号量限制"一次只有一条"，避免几路 whisper 互相拖死
+#      · `bili_transcribe_start(bvid)` / `bili_transcribe_result(job_id)`
+#                                  —— **推荐用法**：立刻返回 job_id，轮次继续干别的；
+#                                    下一轮或收尾时再来取结果。慢活不该挂在一个工具调用的超时上。
+_TRANSCRIBE_SEM = asyncio.Semaphore(1)
+_TRANSCRIBE_JOBS = {}          # job_id -> {"state": running|done|error, "text": str, "bvid": str, "started": ts}
+_TRANSCRIBE_TIMEOUT = 900      # 15 分钟硬顶（原来是 1800，太长）
+_TRANSCRIBE_WAIT = 25         # 直接调用时最多等这么久（客户端单次调用常见 60s 超时）
+_TRANSCRIBE_KEEP = 8           # 只留最近 8 个 job 的结果，避免内存里堆一堆长文本
+_TRANSCRIBE_JOBS_DIR = DUTY_HOME / "tmp" / "jobs"   # job_id → bvid 的落盘映射（跨轮取结果要用）
+
+
+def _pid_alive(pid: int) -> bool:
+    """判断一个 pid 还活着。
+
+    ⚠️ Windows 上不能用 os.kill(pid, 0) —— 那里只认 CTRL_C / CTRL_BREAK，
+    传 0 会真的去 TerminateProcess（等于把别人的转写杀掉）。
+    """
+    try:
+        pid = int(pid)
+    except Exception:
+        return False
+    if pid <= 0:
+        return False
+    try:
+        if os.name == "nt":
+            import ctypes
+            k32 = ctypes.windll.kernel32
+            h = k32.OpenProcess(0x1000, False, pid)   # PROCESS_QUERY_LIMITED_INFORMATION
+            if not h:
+                return False
+            code = ctypes.c_ulong()
+            ok = k32.GetExitCodeProcess(h, ctypes.byref(code))
+            k32.CloseHandle(h)
+            return bool(ok) and code.value == 259     # STILL_ACTIVE
+        os.kill(pid, 0)
+        return True
+    except Exception:
+        return False
+
+
+def _job_note(job_id: str, bv: str):
+    """把 job_id → bvid 落盘。
+
+    MCP 服务每轮临时挂载、内存 job 表活不过一轮，下一轮 bili_transcribe_result
+    得靠这份映射找回 bvid，再去 tmp/<bv>.txt 取结果。
+    """
+    try:
+        _TRANSCRIBE_JOBS_DIR.mkdir(parents=True, exist_ok=True)
+        p = _TRANSCRIBE_JOBS_DIR / (job_id + ".json")
+        p.write_text(json.dumps({"bvid": bv, "started": _dt.datetime.now().timestamp()}, ensure_ascii=False), encoding="utf-8")
+        cutoff = _dt.datetime.now().timestamp() - 7 * 86400
+        for f in _TRANSCRIBE_JOBS_DIR.glob("*.json"):
+            try:
+                if f.stat().st_mtime < cutoff:
+                    f.unlink()
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def _job_bvid(job_id: str) -> str:
+    try:
+        p = _TRANSCRIBE_JOBS_DIR / (job_id + ".json")
+        if p.exists():
+            return str(json.loads(p.read_text(encoding="utf-8")).get("bvid") or "")
+    except Exception:
+        pass
+    return ""
+
+
+_STT_HOOK = None                 # 宿主注入的转写后端：async def hook(bv) -> (ok, text)
+
+
+def set_stt_hook(fn) -> None:
+    """让宿主（AstrBot 的 STT 模型）来干活；不注入就退回本地 asr.py + .venv-asr。"""
+    global _STT_HOOK
+    _STT_HOOK = fn
+
+
+def _transcribe_paths(bv: str):
+    """返回 (python, script, out_path)。两条后端都没有时返回 (None, 原因, None)。
+
+    ⚠️ 原因那句必须说的是**这个端口真有的东西**：以前写"设置页里有「装转写依赖」"，
+    而 AstrBot 端口没有那个按钮，照着点的人永远找不到（issue 里报过同类问题）。
+    """
+    out = DUTY_HOME / "tmp" / (bv + ".txt")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if _STT_HOOK is not None:
+        return "", "", out                                  # 走宿主的 STT，不需要 python/script
+    py_candidates = [
+        DUTY_HOME / ".venv-asr" / "Scripts" / "python.exe",
+        DUTY_HOME / ".venv-asr" / "bin" / "python",
+    ]
+    py = next((str(p) for p in py_candidates if p.exists()), "")
+    script = DUTY_HOME / "asr.py"
+    if not py or not script.exists():
+        return None, ("没有可用的转写后端：在插件设置里选「语音转写模型」（AstrBot 的 STT），"
+                      f"或自己把 asr.py + .venv-asr 放到 {DUTY_HOME}"), None
+    return py, script, out
+
+
+def _transcribe_read(out) -> str:
+    """把产物读成"给模型看的结果"（空的 / 只有署名 ⇒ 当作没有语音）"""
+    try:
+        if not out.exists():
+            return "转写没产出文件 —— 这条按「读不到」处理，跳过它"
+        text = out.read_text(encoding="utf-8", errors="replace").strip()
+        if not text:
+            return "（空）—— 这条没有语音，跳过它"
+        if len(text) <= 40 and ("字幕by" in text or "字幕BY" in text):
+            return "（只有署名「" + text[:40] + "」）—— 当没有语音处理，跳过"
+        return text[:12000]
+    except Exception as e:
+        return "读转写结果失败：" + str(e)
+
+
+async def _transcribe_run(bv: str) -> str:
+    """真正跑转写（非阻塞）。信号量保证同一时间只有一条在跑。
+
+    ⭐ 2026-11-20 修 #201：以前转写子进程跟着 MCP 进程一起被带走 ——
+    MCP 服务每轮临时挂载、轮次结束就退出，job 表在内存、子进程没了，
+    结果文件 tmp/<bv>.txt 根本没生成，报告里却写着“待转写，下一轮取”。
+    现在两条腿：
+      ① 子进程 **detach**（Windows DETACHED_PROCESS / POSIX start_new_session），
+         轮次结束后继续跑完并写出 tmp/<bv>.txt；
+      ② 起进程之前**先看磁盘**：命中产物就直接读，不再重复跑；
+      ③ 跨进程用 tmp/<bv>.running（里面写 pid）去重，别让两个轮次各跑一份。
+    """
+    py, script, out = _transcribe_paths(bv)
+    if out is None:
+        return str(script)      # script 位置放的是错误文案
+    # ① 磁盘命中：上一轮（同进程或跨进程）已经写好了，直接读
+    if out.exists():
+        return _transcribe_read(out)
+    running = out.parent / (bv + ".running")
+    # ② 别的进程起的转写还活着 ⇒ 别再起一份（whisper 吃 CPU，多开互相拖死）
+    if running.exists():
+        try:
+            other = int(running.read_text(encoding="utf-8").strip() or "0")
+        except Exception:
+            other = 0
+        if other and _pid_alive(other):
+            return "这条视频已经在转写了（另一个进程还活着）—— 下一轮再来取结果"
+        try:
+            running.unlink()
+        except Exception:
+            pass
+    async with _TRANSCRIBE_SEM:
+        if out.exists():
+            return _transcribe_read(out)
+        try:
+            running.write_text(str(os.getpid()), encoding="utf-8")
+        except Exception:
+            pass
+        if not py:
+            # 宿主 STT 那条路：不起子进程，就在本进程里下音频 + 调模型，结果照样落盘给下一轮
+            try:
+                ok, text = await _STT_HOOK(bv)
+            except Exception as e:  # noqa: BLE001 - 转写失败要说原因，但别拖垮这一轮
+                return "转写失败（STT）：" + type(e).__name__ + ": " + str(e)[:200]
+            finally:
+                try:
+                    running.unlink()
+                except Exception:
+                    pass
+            if not ok:
+                return str(text or "转写没产出内容")
+            try:
+                out.write_text(str(text or ""), encoding="utf-8", newline="\n")
+            except OSError as e:
+                return "转写结果写不下去：" + str(e)
+            return _transcribe_read(out)
+        log = out.parent / (bv + ".log")
+        logf = None
+        try:
+            logf = open(log, "ab")
+        except Exception:
+            logf = None
+        try:
+            kwargs = {}
+            if os.name == "nt":
+                kwargs["creationflags"] = (subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS)
+            else:
+                kwargs["start_new_session"] = True
+            # ⭐ 用同步 Popen，不用 asyncio.create_subprocess_exec：
+            #    asyncio 的 subprocess transport 在事件循环关闭时会把自己的子进程收掉
+            #    （实测父进程退出后子进程跑不到 3 秒）；Popen + DETACHED_PROCESS 才是真脱身。
+            proc = subprocess.Popen(
+                [py, str(script), bv, "-o", str(out)],
+                stdin=subprocess.DEVNULL,
+                # 输出重定向到日志文件：父进程（MCP）退出后管道不会跟着断，子进程能安心写完
+                stdout=logf if logf else subprocess.DEVNULL,
+                stderr=logf if logf else subprocess.DEVNULL,
+                env={**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
+                **kwargs,
+            )
+        except Exception as e:
+            if logf:
+                try:
+                    logf.close()
+                except Exception:
+                    pass
+            try:
+                running.unlink()
+            except Exception:
+                pass
+            return "转写启动失败：" + str(e)
+        try:
+            running.write_text(str(proc.pid), encoding="utf-8")
+        except Exception:
+            pass
+        # ③ 轮询等它跑完（最多 15 分钟）：拿「结果文件出现」当完成信号，
+        #    不依赖管道 —— 这样父进程提前退出也不会影响子进程。
+        import time as _time
+        deadline = _time.monotonic() + _TRANSCRIBE_TIMEOUT
+        try:
+            while _time.monotonic() < deadline:
+                if out.exists():
+                    return _transcribe_read(out)
+                if proc.poll() is not None:
+                    break
+                await asyncio.sleep(0.5)
+            else:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                return f"转写超时（{_TRANSCRIBE_TIMEOUT // 60} 分钟）—— 这条按「读不到」处理，跳过它"
+        finally:
+            try:
+                running.unlink()
+            except Exception:
+                pass
+            if logf:
+                try:
+                    logf.close()
+                except Exception:
+                    pass
+        if out.exists():
+            return _transcribe_read(out)
+        tail = ""
+        try:
+            if log.exists():
+                tail = log.read_text(encoding="utf-8", errors="replace")[-400:]
+        except Exception:
+            pass
+        return "转写没产出文件（exit " + str(proc.returncode) + "）：" + tail
+
+
+def _job_prune():
+    if len(_TRANSCRIBE_JOBS) <= _TRANSCRIBE_KEEP:
+        return
+    for k in list(_TRANSCRIBE_JOBS.keys())[: len(_TRANSCRIBE_JOBS) - _TRANSCRIBE_KEEP]:
+        _TRANSCRIBE_JOBS.pop(k, None)
+
+
+async def _job_run(job_id: str, bv: str):
+    try:
+        text = await _transcribe_run(bv)
+        _TRANSCRIBE_JOBS[job_id] = {"state": "done", "text": text, "bvid": bv, "started": _TRANSCRIBE_JOBS.get(job_id, {}).get("started", 0)}
+    except Exception as e:
+        _TRANSCRIBE_JOBS[job_id] = {"state": "error", "text": "转写异常：" + str(e), "bvid": bv, "started": 0}
+
+
+@tool()
+async def bili_transcribe(bvid: str) -> str:
+    """
+    用本地 ASR 把一条**没有字幕**的视频转成文字（慢，几分钟）。
+
+    ⚠️ 这个调用会**等到跑完**才返回（不再阻塞别的工具，但它自己会慢）。
+    更好的用法是先 `bili_transcribe_start` 拿 job_id，这一轮先干别的，之后用 `bili_transcribe_result` 取。
+
+    Args:
+        bvid: BV 号
+
+    Returns:
+        转写出来的文字（截断到 12000 字）；空的 / 只有署名 ⇒ 当作这条没有语音
+    """
+    denied = _guard("bili_transcribe")
+    if denied:
+        return denied
+    bv = str(bvid or "").strip()
+    if not bv.startswith("BV"):
+        return "参数不对：要给 BV 号"
+    # ⭐ 2026-10-25 二次修（真机实测）：直接 await 整条转写 ⇒ 客户端 60s 超时，
+    #    那一轮白等一次、还记了句"转写超时"✗
+    #    ⇒ 现在只等 _TRANSCRIBE_WAIT 秒：跑完就回文本，没跑完就**把 job_id 交回去**，
+    #      由模型下一轮用 bili_transcribe_result 取（比"超时"有用得多）
+    # ⭐ 上一轮已经转好了 ⇒ 直接给，别重跑（#201）。
+    #    先看磁盘、不先看环境：结果已经在，就不该因为 venv 探测失败把已有结果丢掉。
+    _out0 = DUTY_HOME / "tmp" / (bv + ".txt")
+    if _out0.exists():
+        return _transcribe_read(_out0)
+    py, why, out = _transcribe_paths(bv)
+    if not py:
+        return str(why)
+    job_id = "tj" + _dt.datetime.now().strftime("%H%M%S") + "-" + bv[-4:]
+    _job_note(job_id, bv)
+    _TRANSCRIBE_JOBS[job_id] = {"state": "running", "text": "", "bvid": bv, "started": _dt.datetime.now().timestamp()}
+    _job_prune()
+    task = asyncio.create_task(_job_run(job_id, bv))
+    try:
+        await asyncio.wait_for(asyncio.shield(task), timeout=_TRANSCRIBE_WAIT)
+    except asyncio.TimeoutError:
+        return (f"转写还没跑完（超过 {_TRANSCRIBE_WAIT} 秒），已排进后台：job_id={job_id}。\n"
+                "**这一轮别等它** —— 先把报告 / 判重表 / 归档 / 私信做完；"
+                "下一轮或收尾前用 bili_transcribe_result(job_id) 取结果（还 running 就记「已排队，下一轮再判」）。")
+    job = _TRANSCRIBE_JOBS.get(job_id) or {}
+    if job.get("state") == "error":
+        return str(job.get("text") or "转写失败")
+    return str(job.get("text") or "转写没拿到内容")
+
+
+@tool()
+async def bili_transcribe_start(bvid: str) -> str:
+    """
+    开始一条转写任务，**立刻返回 job_id**（推荐用这个 —— 慢活不该占住这一轮）。
+
+    Args:
+        bvid: BV 号
+
+    Returns:
+        JSON：{"ok": true, "job_id": "…", "hint": "…"}
+    """
+    denied = _guard("bili_transcribe_start")
+    if denied:
+        return json.dumps({"ok": False, "error": denied}, ensure_ascii=False)
+    bv = str(bvid or "").strip()
+    if not bv.startswith("BV"):
+        return json.dumps({"ok": False, "error": "参数不对：要给 BV 号"}, ensure_ascii=False)
+    # ⭐ 已经转好了 ⇒ 直接回结果，不再起进程（#201）
+    _out0 = DUTY_HOME / "tmp" / (bv + ".txt")
+    if _out0.exists():
+        return json.dumps({
+            "ok": True, "state": "done", "bvid": bv, "text": _transcribe_read(_out0),
+            "hint": "这条之前已经转过了，直接用这份结果；没有新起进程。",
+        }, ensure_ascii=False)
+    py, why, out = _transcribe_paths(bv)
+    if not py:
+        return json.dumps({"ok": False, "error": why}, ensure_ascii=False)
+    job_id = "tj" + _dt.datetime.now().strftime("%H%M%S") + "-" + bv[-4:]
+    _job_note(job_id, bv)
+    _TRANSCRIBE_JOBS[job_id] = {"state": "running", "text": "", "bvid": bv, "started": _dt.datetime.now().timestamp()}
+    _job_prune()
+    asyncio.create_task(_job_run(job_id, bv))
+    return json.dumps({
+        "ok": True,
+        "job_id": job_id,
+        "hint": "已排队。这一轮**别等**：先把报告 / 判重表 / 私信做完；下一轮或收尾时用 bili_transcribe_result 取结果。",
+    }, ensure_ascii=False)
+
+
+@tool()
+async def bili_transcribe_result(job_id: str) -> str:
+    """
+    取一条转写任务的结果（没有就返回 running）。
+
+    Args:
+        job_id: `bili_transcribe_start` 返回的那个 id
+
+    Returns:
+        JSON：{"state": "running|done|error", "text": "…"}
+    """
+    denied = _guard("bili_transcribe_result")
+    if denied:
+        return json.dumps({"ok": False, "error": denied}, ensure_ascii=False)
+    jid = str(job_id or "").strip()
+    job = _TRANSCRIBE_JOBS.get(jid)
+    if not job:
+        # ⭐ 内存里没有 ⇒ 上一轮那个进程早退了，但转写结果可能已经落盘（#201）
+        bv = _job_bvid(jid)
+        if bv:
+            out = DUTY_HOME / "tmp" / (bv + ".txt")
+            if out.exists():
+                return json.dumps({"ok": True, "state": "done", "bvid": bv, "text": _transcribe_read(out)},
+                                  ensure_ascii=False)
+            running = DUTY_HOME / "tmp" / (bv + ".running")
+            pid = 0
+            try:
+                if running.exists():
+                    pid = int(running.read_text(encoding="utf-8").strip() or "0")
+            except Exception:
+                pid = 0
+            if pid and _pid_alive(pid):
+                return json.dumps({
+                    "ok": True, "state": "running", "bvid": bv, "text": "",
+                    "hint": "转写进程还活着（轮次结束后它自己继续跑），这一轮先干别的",
+                }, ensure_ascii=False)
+            return json.dumps({
+                "ok": True, "state": "error", "bvid": bv, "text": "转写进程已经结束，但没产出结果文件 —— 这条按「读不到」跳过",
+            }, ensure_ascii=False)
+        return json.dumps({"ok": False, "state": "unknown", "error": "没有这个 job（可能已经过期，或者 id 打错了）"}, ensure_ascii=False)
+    return json.dumps({
+        "ok": True,
+        "state": job["state"],
+        "bvid": job["bvid"],
+        "text": job.get("text", "") if job["state"] != "running" else "",
+        "hint": "还在跑，这一轮先干别的" if job["state"] == "running" else "",
+    }, ensure_ascii=False)
+
+# ========== Tool 25: 看画面（封面） ==========
+#
+# 图作为 MCP image content 返回，由宿主决定能否进模型上下文。
+# 缩图交给 B 站图片 CDN（URL 后缀 @512w.jpg），不引 Pillow、不落临时文件。
+
+_WEB_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+)
+_COVER_WIDTH = 512
+_HTTP_TIMEOUT = 25               # 图床 / 快照下载统一超时（秒）
+# 防御性上限：实测封面 23–36KB、帧 2.6–29KB，正常走不到这一行
+_MAX_IMAGE_BYTES = 1_500_000
+
+
+def _https(url: str) -> str:
+    """把 B 站的图片/资源地址统一成 https。
+
+    view 接口给的 `pic` 实测 10/10 都是 `http://`，而 http 不会跳转 https；
+    图床请求再带上 SESSDATA 就等于把登录凭据明文发出去。
+    """
+    u = str(url or "")
+    if u.startswith("//"):
+        return "https:" + u
+    if u.startswith("http://"):
+        return "https://" + u[len("http://"):]
+    return u
+
+
+def _cover_url(pic: str, width: int = _COVER_WIDTH) -> str:
+    """封面原图地址 → 带 CDN 缩放后缀（@<宽>w.jpg）的地址，等比不裁切。"""
+    base = _https(str(pic).split("@", 1)[0])
+    return f"{base}@{width}w.jpg"
+
+
+def _image_headers() -> dict:
+    """图床请求头：只给 UA + Referer，**不带 Cookie**（图床不需要登录态）。"""
+    return {"User-Agent": _WEB_UA, "Referer": "https://www.bilibili.com/"}
+
+
+def _text_only(payload: dict) -> list:
+    return [TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))]
+
+
+@tool()
+async def bili_cover(bvid: str) -> list:
+    """
+    看这个视频的封面（等比缩到 512px 宽）
+
+    最便宜的一档"看一眼"：能看出风格、标题美术、大致题材，但看不出具体发生了什么。
+
+    Args:
+        bvid: 视频BV号，如"BV1uNk1YxEJQ"
+
+    Returns:
+        封面图 + 一句说明（标题、时长、图多大）。
+        图能不能真被看见取决于当前模型是否支持图片输入；不支持时会被降级成文字。
+    """
+    import aiohttp
+
+    cred = load_credential()          # 封面是公开的，没登录也取得到
+    try:
+        v = video.Video(bvid=bvid, credential=cred)   # 格式不对时**构造时就抛**
+        info = await v.get_info()
+    except Exception as e:
+        # ⚠️ 2026-10-23 实测两种失败：`62002 稿件不可见`（BV 不存在）
+        #    和 `ArgsException`（格式不对，构造时就抛）。都收成 ok:false。
+        return _text_only({"bvid": bvid, "ok": False, "error": f"取视频信息失败：{e}"})
+
+    pic = str(info.get("pic") or "")
+    if not pic:
+        return _text_only({"bvid": bvid, "ok": False, "error": "这个视频没有封面地址"})
+
+    url = _cover_url(pic)
+    try:
+        timeout = aiohttp.ClientTimeout(total=_HTTP_TIMEOUT)
+        async with aiohttp.ClientSession(timeout=timeout) as s:
+            async with s.get(url, headers=_image_headers(), proxy=_PROXY or None) as resp:
+                if resp.status != 200:
+                    raise RuntimeError(f"HTTP {resp.status}")
+                raw = await resp.read()
+                mime = (resp.headers.get("Content-Type") or "image/jpeg").split(";")[0].strip()
+    except Exception as e:
+        return _text_only({"bvid": bvid, "ok": False, "error": f"下载封面失败：{e}"})
+
+    allowed = ("image/jpeg", "image/png", "image/webp", "image/gif")
+    if mime not in allowed:
+        return _text_only({"bvid": bvid, "ok": False, "error": f"封面不是可用的图片类型：{mime}"})
+    if len(raw) > _MAX_IMAGE_BYTES:
+        return _text_only({
+            "bvid": bvid, "ok": False,
+            "error": f"封面太大（{len(raw) // 1024}KB），没放进来",
+        })
+
+    return [
+        TextContent(type="text", text=json.dumps({
+            "bvid": bvid,
+            "ok": True,
+            "title": info.get("title"),
+            "duration": info.get("duration"),
+            "cover_kb": round(len(raw) / 1024, 1),
+        }, ensure_ascii=False)),
+        ImageContent(
+            type="image",
+            data=base64.b64encode(raw).decode("ascii"),
+            mimeType=mime,
+        ),
+    ]
+
+
+# ========== Tool 26: 看画面（画面帧） ==========
+#
+# 画面来自 B 站自带的故事板（x/player/videoshot），不解码视频、不用 ffmpeg。
+# Video.get_video_snapshot() 有封装，但 pvideo 默认 True 会走老接口，必须传 False。
+# 裁切用 Pillow（requirements 里的 qrcode[pil] 已经带进来）。
+
+_FRAME_MAX = 6
+_TILE_W_DEFAULT = 480
+_TILE_H_DEFAULT = 270
+
+
+def _snapshot_entries(data: dict, duration: float = 0.0) -> list:
+    """把 videoshot 的 index 归一成 [(秒, 块序号), ...]。
+
+    时间单位实测两种都出现过（秒 / 毫秒），只能靠和时长比较来判断：
+    超过时长 1.5 倍才当毫秒。⚠️ 别再加"绝对值大于某个数就当毫秒"这类判据 ——
+    6 小时视频的秒数（22163）会被误判成毫秒，三帧全塌到同一块、时间缩小 1000 倍。
+    """
+    raws = []
+    for i, item in enumerate(data.get("index") or []):
+        ts = item.get("timestamp") if isinstance(item, dict) else item
+        try:
+            raws.append((float(ts), i))
+        except (TypeError, ValueError):
+            continue
+    if not raws:
+        return []
+
+    biggest = max(v for v, _ in raws)
+    looks_ms = duration > 0 and biggest > duration * 1.5
+    scale = 1000.0 if looks_ms else 1.0
+    return [(v / scale, i) for v, i in raws]
+
+
+async def _entries_from_pvdata(data: dict) -> list:
+    """index 为空时的兜底：pvdata 指向一个大端 uint16 秒数数组，与 index 逐项相同。"""
+    url = _https(data.get("pvdata") or "")
+    if not url:
+        return []
+    try:
+        raw = await _fetch_bytes(url, _image_headers())
+    except Exception:
+        return []
+    if not raw or len(raw) % 2:
+        return []
+    count = len(raw) // 2
+    if count > 20000:            # 明显不对，别乱解
+        return []
+    return [(float(sec), i) for i, sec in enumerate(struct.unpack(f">{count}H", raw))]
+
+
+async def _fetch_bytes(url: str, headers: dict) -> bytes:
+    import aiohttp
+
+    timeout = aiohttp.ClientTimeout(total=_HTTP_TIMEOUT)
+    async with aiohttp.ClientSession(timeout=timeout) as s:
+        async with s.get(_https(url), headers=headers, proxy=_PROXY or None) as resp:
+            if resp.status != 200:
+                raise RuntimeError(f"HTTP {resp.status}")
+            return await resp.read()
+
+
+def _crop_tile(sheet: bytes, tile_index: int, tw: int, th: int) -> bytes:
+    """从拼图里裁出第 tile_index 块，返回 jpeg 字节。"""
+    import io
+
+    from PIL import Image
+
+    img = Image.open(io.BytesIO(sheet))
+    cols = max(1, img.width // tw)
+    rows = max(1, img.height // th)
+    if tile_index >= cols * rows:
+        raise RuntimeError(f"第 {tile_index} 块超出拼图（只有 {cols}×{rows}）")
+    col, row = tile_index % cols, tile_index // cols
+    tile = img.crop((col * tw, row * th, (col + 1) * tw, (row + 1) * th)).convert("RGB")
+    buf = io.BytesIO()
+    tile.save(buf, format="JPEG", quality=85)
+    return buf.getvalue()
+
+
+@tool()
+async def bili_frames(bvid: str, num: int = 3, at: list | None = None) -> list:
+    """
+    看这个视频里的画面（从 B 站自带的故事板里裁几帧）
+
+    想看"它到底拍了什么"就用它。默认按时长均匀取 3 帧；
+    想盯某个时刻（比如字幕里提到的那一段）就传 at（单位：秒），会取**最接近的那一块**。
+
+    Args:
+        bvid: 视频BV号，如"BV1uNk1YxEJQ"
+        num: 取几帧，1-6，默认 3
+        at: 指定时间点（秒）的列表；传了就以它为准，忽略 num
+
+    Returns:
+        若干张 480×270 的画面 + 一句说明（时长、实际取到的那一刻、哪几帧失败）。
+        失败会写进 failed。**多P 视频的故事板通常只覆盖第 1P**，返回里会用
+        covered_sec / pages 标明实际覆盖范围。图能否被看见取决于模型是否支持图片输入。
+    """
+    cred = load_credential()          # 故事板不登录也能取
+    try:
+        v = video.Video(bvid=bvid, credential=cred)
+        info = await v.get_info()
+    except Exception as e:
+        return _text_only({"bvid": bvid, "ok": False, "error": f"取视频信息失败：{e}"})
+    duration = float(info.get("duration") or 0)
+    pages = info.get("pages") or []
+    cid = info.get("cid") or ((pages or [{}])[0].get("cid") or 0)
+    if not cid:
+        return _text_only({"bvid": bvid, "ok": False, "error": "拿不到 cid"})
+
+    # 故事板只覆盖第 1P：目标时间点按"实际覆盖的长度"算，别落到没采样的 P2 上
+    covered = float(pages[0].get("duration") or duration) if pages else duration
+    covered = covered or duration
+
+    # index 会偶发返回空（实测约 25%）：先用 pvdata 兜底，两个都空才重试
+    snap = {}
+    entries = []
+    last_err = None
+    for attempt in range(2):
+        try:
+            snap = await v.get_video_snapshot(cid=cid, json_index=True, pvideo=False) or {}
+            last_err = None
+        except Exception as e:
+            snap, last_err = {}, e
+        entries = _snapshot_entries(snap, covered)
+        if not entries:
+            entries = await _entries_from_pvdata(snap)
+        if entries and (snap.get("image") or []):
+            break
+        if attempt < 1:
+            await asyncio.sleep(1.0)
+
+    sheets = snap.get("image") or []
+    if not entries or not sheets:
+        err = f"（最后一次错误：{last_err}）" if last_err is not None else ""
+        return _text_only({
+            "bvid": bvid, "ok": False,
+            "error": f"取不到画面快照（试了 2 次）{err}",
+        })
+
+    # 覆盖长度以**故事板实测到的那一刻**为准（比 P1 的标称时长保守，通常短 1–10%）
+    story_max = max((e[0] for e in entries), default=0.0)
+    if story_max > 0:
+        covered = min(covered, story_max)
+
+    # 目标时间点：传了 at 就用它；否则按"覆盖长度"均分
+    if at:
+        targets = [min(max(0.0, float(t)), max(0.0, covered - 0.1)) for t in at][:_FRAME_MAX]
+    else:
+        n = max(1, min(int(num or 3), _FRAME_MAX))
+        targets = [covered * (i + 1) / (n + 1) for i in range(n)]
+
+    picked = []
+    for t in targets:
+        ts, tile = min(entries, key=lambda e: abs(e[0] - t))
+        picked.append((round(t, 1), round(ts, 1), tile))
+
+    tw = int(snap.get("img_x_size") or _TILE_W_DEFAULT)
+    th = int(snap.get("img_y_size") or _TILE_H_DEFAULT)
+    headers = _image_headers()
+
+    cache = {}
+
+    async def get_sheet(no: int) -> bytes:
+        if no not in cache:
+            if no >= len(sheets):
+                raise RuntimeError(f"拼图 {no} 不存在（共 {len(sheets)} 张）")
+            cache[no] = await _fetch_bytes(str(sheets[no]), headers)
+        return cache[no]
+
+    # 每张拼图装几块要等第一张下来才知道（列数 = 宽 // 块宽）
+    blocks, frames, failed = [], [], []
+    cap = None
+    for i, (want, got, tile) in enumerate(picked):
+        try:
+            if cap is None:
+                first = await get_sheet(0)
+                import io
+
+                from PIL import Image
+
+                im = Image.open(io.BytesIO(first))
+                cap = max(1, (im.width // tw) * (im.height // th))
+            sheet_no, pos = tile // cap, tile % cap
+            raw = _crop_tile(await get_sheet(sheet_no), pos, tw, th)
+            if len(raw) > _MAX_IMAGE_BYTES:
+                raise RuntimeError(f"这一帧太大（{len(raw) // 1024}KB）")
+            blocks.append(ImageContent(
+                type="image",
+                data=base64.b64encode(raw).decode("ascii"),
+                mimeType="image/jpeg",
+            ))
+            frames.append({"index": i, "want_sec": want, "got_sec": got,
+                           "kb": round(len(raw) / 1024, 1)})
+        except Exception as e:
+            failed.append({"index": i, "want_sec": want, "got_sec": got, "reason": str(e)})
+
+    if not blocks:
+        return _text_only({
+            "bvid": bvid, "ok": False,
+            "error": "一帧都没取到", "failed": failed,
+        })
+
+    return [
+        TextContent(type="text", text=json.dumps({
+            "bvid": bvid,
+            "ok": True,
+            "title": info.get("title"),
+            "duration": duration,
+            "covered_sec": round(covered, 1),
+            "pages": max(1, len(pages)),
+            "tile": f"{tw}x{th}",
+            "frames": frames,
+            "failed": failed,        # 空列表 = 全成
+            "note": "want_sec 是想要的时刻，got_sec 是实际取到的那一块（故事板按固定间隔切）；"
+                    "多P 视频只覆盖第 1P，看 covered_sec",
+        }, ensure_ascii=False)),
+        *blocks,
+    ]
+
+
+# ========== Tool: 首页推荐流（不填关键词时用它，替代固定关键词搜索） ==========
+# ⭐ 为什么要它（2026-10-23 主人拍板）：
+#    以前不填关键词就用内置那几组（DeepSeek Harness / DSH 插件 …）⇒ **所有装了插件的人刷的是同一批视频**
+#    ⇒ 相关视频的评论区必然堆成一片"同款插件在互相报到" ✗
+#    推荐流按各自账号画像推，天然散开 ✓ —— 这是结构性解法，比"每轮少发几条"靠谱得多。
+#
+# ⚠️ 它需要登录凭证（匿名也能拿到一部分，但带凭证才是"这个账号的推荐"），
+#    所以这里用 load_credential()；拿不到就退成匿名（仍然能用，只是不那么"散"）。
+@tool()
+async def bili_recommend(ps: int = 20) -> str:
+    """
+    获取「首页推荐流」的视频（按当前登录账号的画像）
+
+    Args:
+        ps: 返回几条，默认 20，最多 40
+
+    Returns:
+        JSON 格式的视频列表，字段与 bili_search 对齐（bvid / title / author / play / danmaku / duration…）
+    """
+    await _throttle()
+    denied = _guard("bili_recommend")
+    if denied:
+        return json.dumps({"ok": False, "error": denied}, ensure_ascii=False)
+
+    cred = None
+    try:
+        cred = load_credential()
+    except Exception:
+        cred = None
+
+    try:
+        data = await homepage.get_videos(credential=cred)
+    except Exception as e:  # noqa: BLE001 - 统一收成 ok:false，别把原始异常甩给模型
+        return json.dumps({"ok": False, "error": f"取推荐流失败：{e}"}, ensure_ascii=False)
+
+    items = []
+    if isinstance(data, dict):
+        items = data.get("item") or data.get("data") or []
+    elif isinstance(data, list):
+        items = data
+
+    videos = []
+    for it in items[: max(1, min(int(ps), 40))]:
+        if not isinstance(it, dict):
+            continue
+        # 只留视频（推荐流里会混进直播 / 番剧 / 广告卡片）
+        if it.get("goto") and it.get("goto") != "av":
+            continue
+        if not it.get("bvid"):
+            continue
+        owner = it.get("owner") or {}
+        stat = it.get("stat") or {}
+        dur = it.get("duration")
+        videos.append({
+            "bvid": it.get("bvid", ""),
+            "title": str(it.get("title", "")).strip(),
+            "author": owner.get("name", ""),
+            "play": stat.get("view", 0),
+            "danmaku": stat.get("danmaku", 0),
+            "like": stat.get("like", 0),
+            "duration": f"{int(dur) // 60}:{int(dur) % 60:02d}" if isinstance(dur, (int, float)) else str(dur or ""),
+            "pubdate": it.get("pubdate", 0),
+            "reason": (it.get("rcmd_reason") or {}).get("content", "") if isinstance(it.get("rcmd_reason"), dict) else "",
+        })
+
+    return json.dumps({
+        "ok": True,
+        "source": "recommend",
+        "count": len(videos),
+        "videos": videos,
+    }, ensure_ascii=False)
+
+
+# ========== 启动 ==========
+
+if __name__ == "__main__":
+    mcp.run(transport="stdio")

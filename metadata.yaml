@@ -1,0 +1,14 @@
+name: bili_scroll
+author: racio
+version: "0.2.0"
+display_name: 刷B站
+description: 每天替你在 B 站值班一轮：搜片、读字幕原文判断、写一份日报，特别值得的可选发评论 @ 你。
+short_desc: B 站值班：读字幕挑片写日报
+category: 娱乐
+repository: https://github.com/raciott/astrbot-bili-scroll
+astrbot_version: ">=4.30.0"
+views:
+  - name: wall
+    target: plugin_page
+    title: 值班面板
+    icon: views/wall/icon.svg

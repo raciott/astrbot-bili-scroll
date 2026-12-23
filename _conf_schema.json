@@ -1,0 +1,233 @@
+{
+  "enabled": {
+    "description": "总开关",
+    "type": "bool",
+    "default": true,
+    "hint": "关掉后定时器不会再自己跑一轮，手动命令也仍可用。"
+  },
+  "targetUmo": {
+    "description": "日报发到哪个会话",
+    "type": "string",
+    "default": "",
+    "_special": "umo",
+    "hint": "扫码登录后随便在一个会话里发 /刷B站 绑定 也可以。留空 = 只写在 WebUI 里。"
+  },
+  "providerId": {
+    "description": "值班模型",
+    "type": "string",
+    "default": "",
+    "_special": "select_provider",
+    "hint": "跑一轮用的对话模型。留空 = 用列表里第一个。"
+  },
+  "visionProviderId": {
+    "description": "看图模型",
+    "type": "string",
+    "default": "",
+    "_special": "select_provider",
+    "hint": "值班模型不支持图片时，用它把封面/画面转述成文字。留空 = 不看画面。"
+  },
+  "sttProviderId": {
+    "description": "语音转写模型",
+    "type": "string",
+    "default": "",
+    "_special": "select_provider_stt",
+    "hint": "没有字幕的片子走语音转写。留空 = 跳过转写。"
+  },
+  "useRecommend": {
+    "description": "用首页推荐流当片源",
+    "type": "bool",
+    "default": true,
+    "hint": "关掉就只按下面的关键词搜。"
+  },
+  "keywords": {
+    "description": "搜索关键词",
+    "type": "list",
+    "items": { "type": "string" },
+    "default": [],
+    "hint": "每行一个，例如：AI 工具 / 键盘 / 三国。留空也行（只走推荐流）。"
+  },
+  "recommendCount": {
+    "description": "推荐流取几条",
+    "type": "int",
+    "default": 30
+  },
+  "searchNum": {
+    "description": "每个关键词搜几条",
+    "type": "int",
+    "default": 8
+  },
+  "searchPages": {
+    "description": "每个关键词翻几页",
+    "type": "int",
+    "default": 1,
+    "hint": "1 到 5。翻得越多候选越宽，但一轮的耗时也涨。关键词少的时候调这个比加关键词划算。"
+  },
+  "maxVideos": {
+    "description": "一轮最多判几只片子",
+    "type": "int",
+    "default": 6,
+    "hint": "控制一轮的耗时和 token，超了就停。"
+  },
+  "minDuration": {
+    "description": "短于多少秒不看",
+    "type": "int",
+    "default": 60
+  },
+  "excludeWords": {
+    "description": "看到就跳过的词",
+    "type": "list",
+    "items": { "type": "string" },
+    "default": [],
+    "hint": "标题或 UP 主命中这些词的片子，工具直接不给你当候选，例如：直播回放、切片、广告。"
+  },
+  "autoRound": {
+    "description": "谷时自动跑",
+    "type": "bool",
+    "default": false,
+    "hint": "开启后在下面的谷时窗口里每天自动跑一轮。"
+  },
+  "windows": {
+    "description": "谷时窗口(北京时间)",
+    "type": "string",
+    "default": "12:00-14:00,18:00-09:00",
+    "hint": "逗号分隔的 HH:MM-HH:MM，支持跨零点。周末全天算谷时。每一档跑成一次就不再跑；一轮失败了同档还能再试，最多 3 次。"
+  },
+  "dailyQuota": {
+    "description": "日报每天最多推荐几条",
+    "type": "int",
+    "default": 3,
+    "hint": "按日报里的 ### BV 行计数（代码块里举的例子不算），用完就不再写新的推荐。"
+  },
+  "perRoundMax": {
+    "description": "一轮最多写几条推荐",
+    "type": "int",
+    "default": 5,
+    "hint": "挡一轮的，跟上面的每日配额分开设：每日 3 条、单轮 5 条时，第 4 条会被配额拦下。"
+  },
+  "seenKeepDays": {
+    "description": "看过的记几天",
+    "type": "int",
+    "default": 14,
+    "hint": "判过的片子在这么多天内不会重复出现在日报里。超出天数的行会先抄进 digest/ 月度归档再删。"
+  },
+  "autoComment": {
+    "description": "允许发评论",
+    "type": "bool",
+    "default": false,
+    "hint": "⚠️ 这是拿你的 B 站号说话，默认关。开了也必须先填「要 @ 谁」。"
+  },
+  "mentionUser": {
+    "description": "评论里要 @ 谁",
+    "type": "string",
+    "default": "",
+    "hint": "填 UID 数字，或 @你的用户名。留空时即使开了评论也不会 @ 人。"
+  },
+  "commentMaxPerRound": {
+    "description": "一轮最多评几条",
+    "type": "int",
+    "default": 1
+  },
+  "commentLength": {
+    "description": "评论最长多少字",
+    "type": "int",
+    "default": 0,
+    "hint": "0 = 不限。设了会在提示里要求模型收在这个字数内，长了工具会拒。"
+  },
+  "replyToComments": {
+    "description": "允许回别人给我的评论",
+    "type": "bool",
+    "default": false,
+    "hint": "⚠️ 同样是拿你的号说话，默认关。开了每轮按「一轮最多回几条」限。"
+  },
+  "replyPerRound": {
+    "description": "一轮最多回几条",
+    "type": "int",
+    "default": 1,
+    "hint": "只在「允许回别人给我的评论」开着时有意义。0 = 一条都不回。"
+  },
+  "favFolderId": {
+    "description": "收藏夹 ID",
+    "type": "int",
+    "default": 0,
+    "hint": "挑中的片子自动存进这个收藏夹。0 = 不自动存。不知道 ID 就在群里发 /刷B站 收藏夹 列一下。"
+  },
+  "dmUid": {
+    "description": "私信发给谁(UID)",
+    "type": "string",
+    "default": "",
+    "hint": "填你自己的 B 站 UID 数字。私信模式下收件人固定成这个号，模型改不了。"
+  },
+  "dmMode": {
+    "description": "私信模式",
+    "type": "string",
+    "default": "off",
+    "options": ["off", "only", "both"],
+    "hint": "off=不发私信；only=只发私信不评论；both=都发。"
+  },
+  "dmWatch": {
+    "description": "读我收到的私信",
+    "type": "bool",
+    "default": false,
+    "hint": "开了一轮里才能看你收到的私信（并按下面的每日上限挑性的回）。关着就只能发不能读。"
+  },
+  "dmReplyPerDay": {
+    "description": "私信每天最多回几条",
+    "type": "int",
+    "default": 0,
+    "hint": "0 = 只读不回。B 站对陌生人私信有频率限制，建议先从 2、3 试。"
+  },
+  "personaPrompt": {
+    "description": "你是谁（人设）",
+    "type": "text",
+    "default": "",
+    "hint": "拼在章程最前面的「你是谁」一节，例如「你是一个只关心动手教程的值班员」。留空 = 用章程默认。"
+  },
+  "charterAppend": {
+    "description": "追加到章程的私人偏好",
+    "type": "text",
+    "default": "",
+    "hint": "比如「我在学 Rust，这类优先」。会拼在一轮开头的判定要求后面。"
+  },
+  "reportLevel": {
+    "description": "日报详细程度",
+    "type": "string",
+    "default": "full",
+    "options": ["full", "light", "off"],
+    "hint": "full=照章程正常写；light=每只只写档位+一句话+链接（省 token）；off=这一轮没产出时也不补占位段。"
+  },
+  "runTimeoutMinutes": {
+    "description": "一轮最多跑几分钟",
+    "type": "int",
+    "default": 25,
+    "hint": "5 到 120，留空按 25 算。开了转写或看画面建议放宽。超时就掐掉这一轮，算这一档失败一次。"
+  },
+  "manualMax": {
+    "description": "手动跑每天最多几轮",
+    "type": "int",
+    "default": 0,
+    "hint": "0 = 不限。设了以后 /刷B站 跑一轮 和面板上的按钮都会按这个挡。"
+  },
+  "manualCooldownMin": {
+    "description": "两轮手动之间至少隔几分钟",
+    "type": "int",
+    "default": 0,
+    "hint": "0 = 不隔。手滑连点时用这个挡一下，免得白烧 token。"
+  },
+  "transcribe": {
+    "description": "允许语音转写",
+    "type": "bool",
+    "default": false,
+    "hint": "没字幕时下载音频转文字，耗时长，建议只在有 STT 模型时开。"
+  },
+  "visionEnabled": {
+    "description": "允许看封面/画面",
+    "type": "bool",
+    "default": true
+  },
+  "debugLog": {
+    "description": "详细日志",
+    "type": "bool",
+    "default": false,
+    "hint": "把每一轮的工具调用写进 AstrBot 日志。"
+  }
+}

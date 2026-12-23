@@ -1,0 +1,310 @@
+"""WebUI 面板的后端：把「状态 / 日报 / 视频墙 / 跑一轮 / 扫码」开成插件 Web API。
+
+页面侧只能走 `bridge.apiGet/apiPost`（AstrBot 的插件页面桥），所以这里不暴露原始
+FastAPI 请求对象，一律 `json_response`。图片走 data URL —— 插件页面的静态资源带
+path-token，直接拼 URL 反而麻烦。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import datetime as dt
+import json
+import re
+
+from astrbot.api import logger
+from astrbot.api.web import error_response, json_response, request
+
+from . import duty
+from .store import (
+    HOME,
+    beijing_now,
+    day_key,
+    in_window,
+    last_round_day,
+    logged_comments,
+    next_window_gap,
+    parse_windows,
+    report_text,
+    seen_path,
+    status_snapshot,
+)
+
+PLUGIN = "bili_scroll"
+IMG_DIR = HOME / "images"
+MAX_IMAGE = 2 * 1024 * 1024
+
+_BLOCK_RE = re.compile(r"(?m)^###\s+(BV[0-9A-Za-z]{5,})\s*(.*)$")
+_TIER_RE = re.compile(r"档位[^:：]{0,4}[:：]\s*\*{0,2}\s*(值得看|可以看|不值当)")
+_UP_RE = re.compile(r"UP\s*主?[^:：]{0,2}[:：]\s*([^\n|]{1,40})")
+_LABEL_RE = re.compile(r"^\*{0,2}\s*(UP\s*主?|档位|链接|播放量|时长|字幕|结论|理由|小结)[^:：]{0,4}[:：]")
+_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _reco_blocks(text: str) -> list[dict]:
+    """日报里每个 `### BV号 标题` 段落 → 一张卡片（档位 / UP / 理由）。"""
+    out = []
+    hits = list(_BLOCK_RE.finditer(text or ""))
+    for i, m in enumerate(hits):
+        body = text[m.end(): hits[i + 1].start()] if i + 1 < len(hits) else text[m.end():]
+        up = _UP_RE.search(body)
+        tier = _TIER_RE.search(body)
+        reason = " ".join(
+            ln.strip(" #-*\u3000") for ln in body.splitlines()
+            if ln.strip() and "http" not in ln and not _LABEL_RE.match(ln.strip())
+        )
+        out.append({
+            "bvid": m.group(1),
+            "title": m.group(2).strip().strip("*#\u3000").strip(),
+            "up": (up.group(1).strip() if up else ""),
+            "tier": tier.group(1) if tier else "",
+            "reason": reason[:160],
+            "link": f"https://www.bilibili.com/video/{m.group(1)}",
+        })
+    return out
+
+
+_HEAD_RE = re.compile(r"(?m)^#{2,4}\s")
+
+
+def _block_raw(text: str, bvid: str) -> str:
+    """日报里这只片子那一段的原文（含 `###` 行）——卡片只截 160 字，点开要看全的。"""
+    for m in _BLOCK_RE.finditer(text or ""):
+        if m.group(1) != bvid:
+            continue
+        nxt = _HEAD_RE.search(text, m.end())
+        return text[m.start(): nxt.start() if nxt else len(text)].strip()
+    return ""
+
+
+def _cover_of(bvid: str) -> str:
+    """这只片子有没有落过图（封面或抽帧），有就取最近那张的文件名。"""
+    try:
+        files = [p for p in IMG_DIR.glob(f"{bvid}_*") if p.is_file()]
+    except OSError:
+        return ""
+    if not files:
+        return ""
+    try:
+        return max(files, key=lambda p: p.stat().st_mtime).name
+    except OSError:
+        return ""
+
+
+def _seen_rows(limit: int) -> list[dict]:
+    p = seen_path()
+    if not p.exists():
+        return []
+    rows = []
+    for ln in p.read_text(encoding="utf-8", errors="replace").splitlines():
+        cells = [c.strip() for c in ln.strip().strip("|").split("|")]
+        if len(cells) < 5 or not cells[0][:4].isdigit():
+            continue
+        rows.append({"date": cells[0], "bvid": cells[1], "title": cells[2],
+                     "up": cells[3], "status": cells[4]})
+    rows.sort(key=lambda r: (r["date"], r["bvid"]), reverse=True)
+    return rows[:limit]
+
+
+class Panel:
+    """把手册里那些命令背后的数据开给页面；跑一轮用后台任务，别把 HTTP 请求挂住。"""
+
+    def __init__(self, star, cfg_of) -> None:
+        self.star = star
+        self.cfg_of = cfg_of
+        self.task: asyncio.Task | None = None
+        self.last: dict = {}
+
+    def busy(self) -> bool:
+        """面板要看得见的"有轮在跑" —— 包括定时器或聊天里手动起的那轮，不只是自己点的。"""
+        if self.task and not self.task.done():
+            return True
+        try:
+            return bool(self.star.busy())
+        except Exception:  # noqa: BLE001 - 版本对不上时退回自己那份判断
+            return False
+
+    def register(self) -> None:
+        ctx = self.star.context
+        for route, handler, methods in (
+            (f"/{PLUGIN}/status", self.status, ["GET"]),
+            (f"/{PLUGIN}/report", self.report, ["GET"]),
+            (f"/{PLUGIN}/wall", self.wall, ["GET"]),
+            (f"/{PLUGIN}/reco", self.reco, ["GET"]),
+            (f"/{PLUGIN}/seen", self.seen, ["GET"]),
+            (f"/{PLUGIN}/image", self.image, ["GET"]),
+            (f"/{PLUGIN}/run", self.run, ["POST"]),
+            (f"/{PLUGIN}/login/start", self.login_start, ["POST"]),
+            (f"/{PLUGIN}/login/poll", self.login_poll, ["GET"]),
+            (f"/{PLUGIN}/selfcheck", self.selfcheck, ["GET"]),
+            (f"/{PLUGIN}/recheck", self.recheck, ["POST"]),
+        ):
+            ctx.register_web_api(route, handler, methods, "刷B站 WebUI")
+
+    # ========== 只读 ==========
+
+    async def status(self):
+        cfg = self.cfg_of()
+        snap = status_snapshot()
+        windows = parse_windows(cfg.get("windows") or "")
+        gap = next_window_gap(windows)
+        snap.update({
+            "quota": int(cfg.get("dailyQuota") or 3),
+            "auto_round": bool(cfg.get("autoRound")),
+            "enabled": bool(cfg.get("enabled")),
+            "in_window": in_window(beijing_now(), windows) if windows else False,
+            "next_gap": gap,
+            "last_round": last_round_day(),
+            "auto_comment": bool(cfg.get("autoComment")),
+            "fav_folder": int(cfg.get("favFolderId") or 0),
+            "comments_today": len(logged_comments()),
+            "dm_mode": cfg.get("dmMode") or "off",
+            "model": cfg.get("providerId") or "(跟会话走)",
+            "vision": cfg.get("visionProviderId") or "(不转述)",
+            "home": str(HOME),
+            "running": self.busy(),
+            "last_result": self.last,
+        })
+        return json_response(snap)
+
+    async def report(self):
+        day = str(request.query.get("day") or "").strip()
+        if day and not _DAY_RE.match(day):
+            return error_response("day 要写成 2026-12-21 这样")
+        text = report_text(day or None)
+        return json_response({"day": day or day_key(), "text": text,
+                              "items": _reco_blocks(text)})
+
+    async def wall(self):
+        days = max(1, min(int(request.query.get("days", 3, type=int) or 3), 30))
+        cards, taken = [], set()
+        now = beijing_now()
+        for i in range(days):
+            day = (now - dt.timedelta(days=i)).strftime("%Y-%m-%d")
+            for item in _reco_blocks(report_text(day)):
+                if item["bvid"] in taken:
+                    continue
+                taken.add(item["bvid"])
+                cards.append({**item, "day": day, "cover": _cover_of(item["bvid"])})
+        return json_response({"days": days, "cards": cards})
+
+    async def reco(self):
+        """点开卡片看完整判断：返回这只 BV 在日报里那一段的原文。"""
+        bvid = str(request.query.get("bvid") or "").strip()
+        if not re.fullmatch(r"BV[0-9A-Za-z]{5,}", bvid):
+            return error_response("bvid 要写成 BV1xx411c7mD 这样")
+        day = str(request.query.get("day") or "").strip()
+        if day and not _DAY_RE.match(day):
+            return error_response("day 要写成 2026-12-21 这样")
+        day = day or day_key()
+        raw = _block_raw(report_text(day), bvid)
+        if not raw:
+            return error_response(f"{day} 的日报里没有 {bvid} 这一段", status_code=404)
+        item = next((i for i in _reco_blocks(raw) if i["bvid"] == bvid), {})
+        return json_response({
+            "day": day, "bvid": bvid, "text": raw, "cover": _cover_of(bvid),
+            "title": item.get("title", ""), "up": item.get("up", ""),
+            "tier": item.get("tier", ""), "link": f"https://www.bilibili.com/video/{bvid}",
+        })
+
+    async def seen(self):
+        limit = request.query.get("limit", 40, type=int)
+        return json_response({"rows": _seen_rows(max(1, min(int(limit or 40), 300)))})
+
+    async def image(self):
+        """只吐 images/ 下我们自己在的那批图，名字由 `_dump` 决定。"""
+        name = str(request.query.get("name") or "").strip()
+        if not re.fullmatch(r"BV[0-9A-Za-z]{5,}_[a-z]{3,10}\d{0,3}\.(jpg|png|webp|gif)", name):
+            return error_response("不是插件存过的图")
+        path = (IMG_DIR / name).resolve()
+        if not path.is_file() or path.parent != IMG_DIR.resolve():
+            return error_response("图不在了", status_code=404)
+        if path.stat().st_size > MAX_IMAGE:
+            return error_response("图太大了")
+        mime = {"jpg": "image/jpeg", "png": "image/png",
+                "webp": "image/webp", "gif": "image/gif"}[path.suffix.lstrip(".")]
+        data = base64.b64encode(path.read_bytes()).decode()
+        return json_response({"data_url": f"data:{mime};base64,{data}", "name": name})
+
+    # ========== 会动东西的 ==========
+
+    async def run(self):
+        if self.busy():
+            return json_response({"started": False, "reason": "已经有一轮在跑"})
+        cfg = self.cfg_of()
+        self.last = {}
+        self.task = asyncio.create_task(self._round(cfg))
+        return json_response({"started": True})
+
+    async def _round(self, cfg) -> None:
+        try:
+            res = await self.star.run_round(cfg, trigger="WebUI")
+        except Exception as e:  # noqa: BLE001 - 后台任务炸了也要留下能看的原因
+            logger.exception("[刷B站] WebUI 这一轮炸了")
+            res = {"ok": False, "reason": f"{type(e).__name__}: {e}"}
+        self.last = {k: v for k, v in res.items() if k != "report"}
+        if self.last.get("report_chars") is None:
+            self.last["report_chars"] = len(report_text())
+
+    async def login_start(self):
+        try:
+            data = _as_dict(await _bili_login())
+        except Exception as e:  # noqa: BLE001 - 连不上 B 站要说清出口，别只给个 :（
+            return json_response({"status": "failed",
+                                  "message": f"{type(e).__name__}: {e or '（无详情）'}"})
+        if not data or data.get("status") != "qrcode_ready":
+            return json_response(data or {"status": "failed", "message": "登录没起来"})
+        png = HOME / "qrcode_login.png"
+        try:
+            b64 = base64.b64encode(png.read_bytes()).decode()
+            data["qrcode_data"] = f"data:image/png;base64,{b64}"
+        except OSError:
+            data["qrcode_data"] = ""
+        data.pop("qrcode_image", None)
+        data.pop("qrcode_terminal", None)
+        return json_response(data)
+
+    async def login_poll(self):
+        try:
+            return json_response(_as_dict(await _bili_login_check()) or {"status": "unknown"})
+        except Exception as e:  # noqa: BLE001
+            return json_response({"status": "scanning", "message": f"暂时问不到：{e}"})
+
+    async def selfcheck(self):
+        return json_response({"text": await self.star._selfcheck()})
+
+    async def recheck(self):
+        """面板上催一次评论复核 —— 后台那 90 秒的复核已经排过了，这里是"我现在就要看"。
+
+        最多 6 条、每条之间歇 0.7 秒，请求会挂十几秒；比让用户去翻日志快。
+        """
+        if not logged_comments():
+            return json_response({"count": 0, "reason": "今天没有已发出的评论可复核"})
+        try:
+            n = await duty.recheck_comments(None, 0)
+        except Exception as e:  # noqa: BLE001 - 复核失败要说得出原因，别让按钮点了没反应
+            logger.exception("[刷B站] 面板复核失败")
+            return json_response({"count": 0, "reason": f"{type(e).__name__}: {e}"})
+        return json_response({"count": n})
+
+
+def _as_dict(raw):
+    if isinstance(raw, dict):
+        return raw
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+async def _bili_login():
+    from . import bili_api
+
+    return await bili_api.bili_login()
+
+
+async def _bili_login_check():
+    from . import bili_api
+
+    return await bili_api.bili_login_check()

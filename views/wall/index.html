@@ -1,0 +1,434 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>刷B站 · 值班面板</title>
+    <style>
+      :root {
+        --bg: #f6f7f9; --card: #fff; --line: #e3e6ea; --fg: #1f2329; --dim: #6b7280;
+        --ok: #16a34a; --warn: #d97706; --bad: #dc2626; --accent: #07a4c4;
+      }
+      html[data-theme='dark'] {
+        --bg: #16181d; --card: #1f2229; --line: #2e323b; --fg: #e6e8eb; --dim: #9aa2ad;
+        --ok: #4ade80; --warn: #fbbf24; --bad: #f87171; --accent: #22d3ee;
+      }
+      * { box-sizing: border-box; }
+      /* 滚动条只留功能不留外观：页面和弹层都不显示，滚轮/触摸照常。 */
+      html, dialog#detail { scrollbar-width: none; }
+      html::-webkit-scrollbar, dialog#detail::-webkit-scrollbar { display: none; }
+      body.locked { overflow: hidden; }
+      body { margin: 0; padding: 16px; background: var(--bg); color: var(--fg);
+        font: 14px/1.6 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; }
+      .head { display: flex; align-items: center; justify-content: space-between; gap: 12px;
+        margin-bottom: 12px; }
+      h1 { font-size: 17px; margin: 0; }
+      h2 { font-size: 15px; margin: 22px 0 8px; }
+      .dot { flex: none; width: 10px; height: 10px; border-radius: 50%; background: var(--bad);
+        box-shadow: 0 0 0 3px rgba(220,38,38,.16); cursor: help; }
+      .dot.ok { background: var(--ok); box-shadow: 0 0 0 3px rgba(22,163,74,.16); }
+      .dot.run { background: var(--warn); box-shadow: 0 0 0 3px rgba(217,119,6,.2);
+        animation: pulse 1.4s ease-in-out infinite; }
+      @keyframes pulse { 50% { opacity: .3; } }
+      .bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 6px; }
+      button, select { padding: 6px 12px; border: 1px solid var(--line); border-radius: 8px;
+        background: var(--card); color: var(--fg); font: inherit; cursor: pointer; }
+      button:hover { border-color: var(--accent); }
+      button:disabled { opacity: .55; cursor: progress; }
+      .grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fill, minmax(268px, 1fr)); }
+      .card { position: relative; background: var(--card); border: 1px solid var(--line);
+        border-radius: 12px; overflow: hidden; box-shadow: 0 1px 2px rgba(15,23,42,.06);
+        cursor: pointer; outline: none;
+        transition: transform .22s cubic-bezier(.22,.68,.32,1), box-shadow .22s ease,
+          border-color .22s ease; }
+      @media (prefers-reduced-motion: no-preference) {
+        .card:hover, .card:focus-within {
+          transform: translateY(-6px); border-color: var(--accent);
+          box-shadow: 0 14px 28px -10px rgba(15,23,42,.28), 0 2px 6px rgba(15,23,42,.08);
+        }
+        .card:hover .thumb img, .card:focus-within .thumb img { transform: scale(1.06); }
+        .card:hover .go, .card:focus-within .go { opacity: 1; transform: none; }
+      }
+      .thumb { position: relative; overflow: hidden; background: #0b0d10; }
+      .card .thumb img { display: block; width: 100%; aspect-ratio: 16/9; object-fit: cover;
+        transition: transform .45s cubic-bezier(.22,.68,.32,1); }
+      .card .noimg { width: 100%; aspect-ratio: 16/9; display: grid; place-items: center;
+        color: var(--dim); background: repeating-linear-gradient(45deg, transparent,
+        transparent 9px, rgba(127,127,127,.07) 9px, rgba(127,127,127,.07) 18px); font-size: 12px; }
+      .thumb::after { content: ''; position: absolute; inset: auto 0 0 0; height: 46%;
+        background: linear-gradient(to top, rgba(0,0,0,.5), transparent); pointer-events: none; }
+      .badge { position: absolute; top: 8px; left: 8px; z-index: 1; }
+      .day { position: absolute; bottom: 8px; left: 10px; z-index: 1; color: #e6e8eb;
+        font-size: 11px; text-shadow: 0 1px 2px rgba(0,0,0,.7); }
+      .go { position: absolute; bottom: 7px; right: 9px; z-index: 1; font-size: 11px;
+        color: #fff; background: rgba(0,0,0,.55); padding: 2px 8px; border-radius: 999px;
+        opacity: 0; transform: translateY(5px); transition: opacity .2s ease, transform .2s ease; }
+      .card .body { padding: 10px 12px 12px; }
+      .card a { color: var(--accent); text-decoration: none; word-break: break-all; }
+      .card .title { font-weight: 600; margin-bottom: 4px; display: -webkit-box;
+        -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+      .muted { color: var(--dim); font-size: 12px; }
+      .reason { margin-top: 6px; display: -webkit-box; -webkit-line-clamp: 3;
+        -webkit-box-orient: vertical; overflow: hidden; }
+      .tier { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px;
+        font-weight: 600; backdrop-filter: blur(3px); background: rgba(0,0,0,.5); color: #fff; }
+      .tier.值得看 { background: rgba(22,163,74,.9); color: #fff; }
+      .tier.可以看 { background: rgba(217,119,6,.9); color: #fff; }
+      .tier.不值当 { background: rgba(107,114,128,.85); color: #fff; }
+      pre.report, pre.log { background: var(--card); border: 1px solid var(--line);
+        border-radius: 10px; padding: 12px 14px; white-space: pre-wrap; word-break: break-word;
+        margin: 0; font-family: inherit; }
+      table { width: 100%; border-collapse: collapse; background: var(--card);
+        border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+      th, td { padding: 6px 10px; border-bottom: 1px solid var(--line); text-align: left;
+        font-size: 12px; }
+      th { color: var(--dim); font-weight: 500; background: rgba(127,127,127,.05); }
+      tr:last-child td { border-bottom: 0; }
+      .qr { display: flex; gap: 14px; align-items: flex-start; background: var(--card);
+        border: 1px solid var(--line); border-radius: 10px; padding: 12px; margin-bottom: 8px; }
+      .qr img { width: 168px; height: 168px; image-rendering: pixelated; }
+      .empty { color: var(--dim); padding: 14px; border: 1px dashed var(--line);
+        border-radius: 10px; background: var(--card); }
+      dialog#detail { border: 1px solid var(--line); border-radius: 12px; padding: 0; margin: auto;
+        background: var(--card); color: var(--fg); width: min(780px, 92vw); max-height: 88vh; }
+      dialog#detail[open] { overflow: auto; overscroll-behavior: contain; }
+      dialog#detail::backdrop { background: rgba(8,11,15,.55); backdrop-filter: blur(2px); }
+      dialog#detail .dhead { display: flex; gap: 10px; align-items: flex-start; padding: 12px 14px 6px;
+        position: sticky; top: 0; z-index: 1; background: var(--card); }
+      dialog#detail .dt { flex: 1; font-weight: 600; }
+      dialog#detail #d-close { border: 0; background: none; color: var(--dim); font-size: 20px;
+        line-height: 1; padding: 0 4px; }
+      dialog#detail #d-close:hover { color: var(--fg); }
+      dialog#detail .dmeta { display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+        padding: 0 14px 10px; font-size: 12px; color: var(--dim); }
+      dialog#detail a { color: var(--accent); text-decoration: none; }
+      dialog#detail img { display: block; width: 100%; max-height: 320px; object-fit: cover; }
+      dialog#detail .dbody { padding: 12px 14px 16px; border-top: 1px solid var(--line);
+        font-size: 13px; word-break: break-word; }
+      dialog#detail .kvwrap { display: grid; gap: 5px 18px; margin: 10px 0 14px;
+        grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); }
+      dialog#detail .kv { display: flex; gap: 8px; align-items: baseline; font-size: 12px;
+        border-bottom: 1px dashed var(--line); padding-bottom: 4px; }
+      dialog#detail .kv .k { color: var(--dim); flex: none; min-width: 46px; }
+      dialog#detail .kv .v { color: var(--fg); min-width: 0; overflow-wrap: anywhere; }
+      dialog#detail .dbody p { margin: 0 0 10px; line-height: 1.75; }
+      dialog#detail .dbody p:last-child { margin-bottom: 0; }
+      dialog#detail .dbody .quote { background: rgba(7,164,196,.09); border-radius: 4px;
+        padding: 1px 4px; box-decoration-break: clone; -webkit-box-decoration-break: clone; }
+      dialog#detail .dbody code { background: rgba(127,127,127,.14); padding: 1px 5px;
+        border-radius: 4px; font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+      dialog#detail .dbody ul { margin: 0 0 10px; padding-left: 20px; }
+    </style>
+  </head>
+  <body>
+    <div class="head">
+      <h1>刷B站 · 值班面板</h1>
+      <span class="dot" id="dot" role="status" aria-label="插件状态"></span>
+    </div>
+    <div class="bar">
+      <button id="btn-run">现在跑一轮</button>
+      <button id="btn-login">扫码登录</button>
+      <button id="btn-check">测一下</button>
+      <button id="btn-recheck">复核评论</button>
+      <label class="muted">视频墙
+        <select id="days">
+          <option value="1">今天</option>
+          <option value="3" selected>近 3 天</option>
+          <option value="7">近 7 天</option>
+          <option value="30">近 30 天</option>
+        </select>
+      </label>
+      <button id="btn-refresh">刷新</button>
+    </div>
+    <div class="qr" id="qr" hidden></div>
+    <div id="runlog"></div>
+
+    <h2>视频墙</h2>
+    <div class="grid" id="wall"></div>
+
+    <h2>今日日报</h2>
+    <pre class="report" id="report">加载中…</pre>
+
+    <h2>判重表（最近 40 条）</h2>
+    <div id="seen"></div>
+
+    <h2 id="check-h" hidden>自检输出</h2>
+    <pre class="log" id="check" hidden></pre>
+
+    <dialog id="detail">
+      <div class="dhead">
+        <div class="dt" id="d-title"></div>
+        <button id="d-close" aria-label="关闭">×</button>
+      </div>
+      <div class="dmeta" id="d-meta"></div>
+      <img id="d-img" alt="" hidden>
+      <div class="dbody" id="d-text"></div>
+    </dialog>
+
+    <script type="module">
+      const bridge = window.AstrBotPluginView;
+      const $ = (id) => document.getElementById(id);
+      const esc = (s) => String(s ?? '').replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+
+      const ctx = await bridge.ready();
+      document.documentElement.dataset.theme = ctx.isDark ? 'dark' : 'light';
+      const get = (e, p) => bridge.apiGet(e, p);
+      const post = (e, b) => bridge.apiPost(e, b || {});
+
+      function paintStatus(st) {
+        const dot = $('dot');
+        const gap = st.next_gap;
+        const next = st.in_window ? '现在就在谷时' : (gap < 0 ? '没配窗口' : `下个谷时约 ${gap} 分`);
+        dot.className = 'dot' + (st.running ? ' run' : (st.logged_in ? ' ok' : ''));
+        dot.title = [
+          st.logged_in ? `登录 uid ${st.uid}` : '未登录（点「扫码登录」）',
+          `今日 ${st.quota_used}/${st.quota}`,
+          `近 14 天判过 ${st.seen_count} 只`,
+          `自动跑 ${st.auto_round ? '开' : '关'}（${next}）`,
+          `评论 ${st.auto_comment ? '开' : '关'}｜私信 ${st.dm_mode}`,
+          `收藏夹 ${st.fav_folder || '未设'}｜今日发出评论 ${st.comments_today || 0} 条`,
+          `模型 ${st.model}`,
+          st.running ? '本轮正在跑'
+            : (st.last_result?.ok === true ? `上轮 ${st.last_result.seconds}s`
+              : (st.last_result?.ok === false ? `上轮失败：${st.last_result.reason || '原因见日志'}`
+                : '上轮没跑')),
+        ].filter(Boolean).join('\n');
+        $('btn-run').disabled = !!st.running;
+        $('btn-run').textContent = st.running ? '跑着…（几分钟）' : '现在跑一轮';
+        $('btn-recheck').disabled = !!st.running || !st.comments_today;
+        $('btn-recheck').title = st.comments_today
+          ? `复核今天发出去的 ${st.comments_today} 条评论`
+          : '今天没有已发出的评论可复核';
+      }
+
+      async function loadStatus() {
+        try { paintStatus(await get('status')); }
+        catch (e) { $('dot').className = 'dot'; $('dot').title = '状态取不到：' + e; }
+      }
+
+      async function loadReport() {
+        try {
+          const r = await get('report');
+          $('report').textContent = (r.text || '').trim() || `${r.day} 还没有日报。`;
+        } catch (e) { $('report').textContent = '日报取不到：' + e; }
+      }
+
+      async function loadWall() {
+        const days = $('days').value;
+        try {
+          const w = await get('wall', { days });
+          if (!w.cards.length) {
+            $('wall').innerHTML = `<div class="empty">近 ${days} 天日报里没有 ### BV 段落 —— 先跑一轮。</div>`;
+            return;
+          }
+          const cards = w.cards.map((c) => `
+            <article class="card" tabindex="0" title="点开看完整判断"
+              data-bvid="${esc(c.bvid)}" data-day="${esc(c.day)}" data-title="${esc(c.title || c.bvid)}">
+              <div class="thumb">
+                ${c.cover ? `<img data-img="${esc(c.cover)}" alt="">` : '<div class="noimg">没存过这片的图</div>'}
+                ${c.tier ? `<span class="badge"><span class="tier ${esc(c.tier)}">${esc(c.tier)}</span></span>` : ''}
+                <span class="day">${esc(c.day)}</span>
+                <a class="go" href="${esc(c.link)}" target="_blank" rel="noreferrer">看视频 →</a>
+              </div>
+              <div class="body">
+                <div class="title">${esc(c.title) || esc(c.bvid)}</div>
+                <div class="muted">${esc(c.up) || 'UP 未记'} · <a href="${esc(c.link)}" target="_blank" rel="noreferrer">${esc(c.bvid)}</a></div>
+                ${c.reason ? `<div class="reason muted">${esc(c.reason)}</div>` : ''}
+              </div>
+            </article>`).join('');
+          $('wall').innerHTML = cards;
+          for (const img of $('wall').querySelectorAll('img[data-img]')) {
+            try { img.src = (await get('image', { name: img.dataset.img })).data_url; }
+            catch {
+              const ph = document.createElement('div');
+              ph.className = 'noimg';
+              ph.textContent = '图文件不在了';
+              img.replaceWith(ph);
+            }
+          }
+        } catch (e) { $('wall').innerHTML = `<div class="empty">墙取不到：${esc(String(e))}</div>`; }
+      }
+
+      // 先整体转义再排版：日报是模型产出，不能把原文直接当 HTML 塞进去。
+      const inline = (s) => esc(s)
+        .replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')
+        .replace(/`([^`]+)`/g, '<code>$1</code>')
+        .replace(/(https?:\/\/[^\s<]+)/g, '<a href="$1" target="_blank" rel="noreferrer">$1</a>')
+        .replace(/(「[^」]+」)/g, '<span class="quote">$1</span>');
+
+      const KV_RE = /\*\*([^*]{1,10})\*\*\s*[:：]\s*([^｜]*)/g;
+      const IN_HEAD = new Set(['档位', 'UP主', '链接']);   // 这三项弹层头部已显示，正文不再重复
+
+      function mdLite(src) {
+        const rows = [], paras = [];
+        for (const line of String(src || '').split('\n')) {
+          let ln = line.trim();
+          if (!ln || /^#{1,6}\s*BV/.test(ln)) continue;   // 标题行弹层头部已经显示
+          ln = ln.replace(/^#{1,6}\s*/, '').replace(/[*#\s]+$/, '');
+          const pairs = [...ln.matchAll(KV_RE)];
+          if (pairs.length) {
+            for (const p of pairs) {
+              const k = p[1].trim(), v = p[2].trim().replace(/[*#\s]+$/, '');
+              if (IN_HEAD.has(k)) continue;
+              rows.push(`<div class="kv"><span class="k">${esc(k)}</span><span class="v">${inline(v)}</span></div>`);
+            }
+            ln = ln.replace(KV_RE, '').replace(/^[｜:：\s]+/, '').trim();
+          }
+          if (ln) paras.push(ln);
+        }
+        const html = [];
+        if (rows.length) html.push(`<div class="kvwrap">${rows.join('')}</div>`);
+        let list = [];
+        const flush = () => {
+          if (list.length) html.push(`<ul>${list.map((x) => `<li>${inline(x)}</li>`).join('')}</ul>`);
+          list = [];
+        };
+        for (const p of paras) {
+          const m = p.match(/^[-*+]\s+(.*)$/);
+          if (m) { list.push(m[1]); continue; }
+          flush();
+          html.push(`<p>${inline(p)}</p>`);
+        }
+        flush();
+        return html.join('');
+      }
+
+      const dlg = $('detail');
+      async function openDetail(ds) {
+        $('d-title').textContent = ds.title || ds.bvid;
+        $('d-meta').innerHTML = `<span>${esc(ds.day)} · ${esc(ds.bvid)}</span>`;
+        $('d-img').hidden = true;
+        $('d-text').textContent = '加载中…';
+        dlg.showModal();
+        document.body.classList.add('locked');
+        try {
+          const d = await get('reco', { bvid: ds.bvid, day: ds.day });
+          $('d-title').textContent = d.title || d.bvid;
+          $('d-meta').innerHTML = [
+            d.tier ? `<span class="tier ${esc(d.tier)}">${esc(d.tier)}</span>` : '',
+            `<span>${esc(d.up) || 'UP 未记'}</span>`,
+            `<span>${esc(d.day)}</span>`,
+            `<a href="${esc(d.link)}" target="_blank" rel="noreferrer">${esc(d.bvid)} · 看视频 →</a>`,
+          ].filter(Boolean).join(' ');
+          $('d-text').innerHTML = mdLite(d.text) || '这段没有正文。';
+          if (!d.cover) return;
+          try {
+            $('d-img').src = (await get('image', { name: d.cover })).data_url;
+            $('d-img').hidden = false;
+          } catch { $('d-img').hidden = true; }
+        } catch (e) { $('d-text').textContent = '详情取不到：' + e; }
+      }
+
+      $('wall').addEventListener('click', (e) => {
+        if (e.target.closest('a')) return;
+        const card = e.target.closest('.card');
+        if (card) openDetail(card.dataset);
+      });
+      $('wall').addEventListener('keydown', (e) => {
+        if (e.key !== 'Enter' && e.key !== ' ') return;
+        const card = e.target.closest('.card');
+        if (!card) return;
+        e.preventDefault();
+        openDetail(card.dataset);
+      });
+      $('d-close').onclick = () => dlg.close();
+      dlg.addEventListener('close', () => document.body.classList.remove('locked'));
+
+      async function loadSeen() {
+        try {
+          const s = await get('seen', { limit: 40 });
+          if (!s.rows.length) { $('seen').innerHTML = '<div class="empty">判重表是空的。</div>'; return; }
+          $('seen').innerHTML = '<table><tr><th>日期</th><th>BV</th><th>标题</th><th>UP</th><th>结论</th></tr>' +
+            s.rows.map((r) => `<tr><td>${esc(r.date)}</td><td>${esc(r.bvid)}</td><td>${esc(r.title)}</td>` +
+              `<td>${esc(r.up)}</td><td>${esc(r.status)}</td></tr>`).join('') + '</table>';
+        } catch (e) { $('seen').innerHTML = `<div class="empty">判重表取不到：${esc(String(e))}</div>`; }
+      }
+
+      async function refresh() {
+        await Promise.all([loadStatus(), loadReport(), loadWall(), loadSeen()]);
+      }
+
+      let timer = null;
+      function watchRun() {
+        if (timer) clearInterval(timer);
+        timer = setInterval(async () => {
+          const st = await get('status');
+          paintStatus(st);
+          if (!st.running) {
+            clearInterval(timer); timer = null;
+            $('runlog').innerHTML = st.last_result?.ok
+              ? `<div class="empty">跑完了：${esc(st.last_result.seconds)}s｜判 ${esc(st.last_result.judged ?? '?')} 只｜` +
+                `推荐 ${esc(st.last_result.quota_used ?? '?')} 条｜投递 ${st.last_result.delivered ? '已发' : '没发'}</div>`
+              : `<div class="empty">这轮没跑成：${esc(st.last_result?.reason || '原因见日志')}</div>`;
+            await Promise.all([loadReport(), loadWall(), loadSeen()]);
+          }
+        }, 8000);
+      }
+
+      $('btn-run').onclick = async () => {
+        $('runlog').innerHTML = '<div class="empty">开始跑了，一轮大概几分钟，页面会自己刷新。</div>';
+        try { await post('run'); } catch (e) { $('runlog').textContent = '起不来：' + e; return; }
+        watchRun();
+        await loadStatus();
+      };
+      $('days').onchange = loadWall;
+      $('btn-refresh').onclick = refresh;
+      $('btn-check').onclick = async () => {
+        $('check-h').hidden = $('check').hidden = false;
+        $('check').textContent = '自检中（不花模型的钱）…';
+        try { $('check').textContent = (await get('selfcheck')).text; }
+        catch (e) { $('check').textContent = '自检失败：' + e; }
+      };
+
+      $('btn-recheck').onclick = async () => {
+        const b = $('btn-recheck');
+        b.disabled = true; b.textContent = '复核中…';
+        $('runlog').innerHTML = '<div class="empty">正在 B 站上逐条找今天发出去的评论（几条要十几秒）…</div>';
+        try {
+          const r = await post('recheck');
+          $('runlog').innerHTML = r.count
+            ? `<div class="empty">复核更新了 ${esc(r.count)} 条，看日报里的「评论复核」。</div>`
+            : `<div class="empty">${esc(r.reason || '没查到可复核的评论（已经确认过公开可见的不会重查）')}</div>`;
+          await loadReport();
+        } catch (e) {
+          $('runlog').innerHTML = `<div class="empty">复核失败：${esc(String(e))}</div>`;
+        }
+        b.textContent = '复核评论';
+        await loadStatus();
+      };
+
+      let qrTimer = null;
+      $('btn-login').onclick = async () => {
+        const box = $('qr');
+        box.hidden = false;
+        box.innerHTML = '<div class="muted">正在生成二维码…</div>';
+        let d;
+        try { d = await post('login/start'); } catch (e) { box.innerHTML = `<div class="muted">起不来：${esc(String(e))}</div>`; return; }
+        if (d.status === 'already_logged_in') { box.innerHTML = '<div class="muted">已经登录过了，不用重扫。</div>'; await loadStatus(); return; }
+        if (d.status !== 'qrcode_ready') { box.innerHTML = `<div class="muted">${esc(d.message || d.status || '登录没起来')}</div>`; return; }
+        box.innerHTML = `${d.qrcode_data ? `<img src="${d.qrcode_data}" alt="二维码">` : ''}
+          <div><div>手机 B 站 App 扫这个码（180 秒内），扫完点确认。</div>
+          <div class="muted" style="margin-top:6px">扫不了也可以直接打开：<a href="${esc(d.qrcode_url)}" target="_blank" rel="noreferrer">B 站登录链接</a></div>
+          <div class="muted" id="qrstate">等待扫码…</div></div>`;
+        if (qrTimer) clearInterval(qrTimer);
+        let n = 0;
+        qrTimer = setInterval(async () => {
+          const r = await get('login/poll');
+          if (qrTimer && ++n > 70) { clearInterval(qrTimer); qrTimer = null; $('qrstate').textContent = '等太久了，重新点扫码登录。'; return; }
+          if (r.status === 'done') {
+            clearInterval(qrTimer); qrTimer = null;
+            box.innerHTML = `<div class="muted">登录上了 ✓ ${esc(r.uname || '')} ${esc(r.uid || '')}</div>`;
+            await refresh();
+          } else if (['timeout', 'failed', 'no_cookie'].includes(r.status)) {
+            clearInterval(qrTimer); qrTimer = null;
+            box.innerHTML = `<div class="muted">${esc(r.message || r.status)}</div>`;
+          } else if ($('qrstate')) {
+            $('qrstate').textContent = r.message || r.status;
+          }
+        }, 3000);
+      };
+
+      await refresh();
+    </script>
+  </body>
+</html>
