@@ -6,38 +6,75 @@
     <title>刷B站 · 值班面板</title>
     <style>
       :root {
-        --bg: #f6f7f9; --card: #fff; --line: #e3e6ea; --fg: #1f2329; --dim: #6b7280;
-        --ok: #16a34a; --warn: #d97706; --bad: #dc2626; --accent: #07a4c4;
+        --bg: #f3f6fa; --card: #fff; --line: #e4e9f0; --fg: #172033; --dim: #758198;
+        --ok: #15966a; --warn: #dc8a16; --bad: #d94b55; --accent: #4169e1;
+        --soft: #edf2ff; --shadow: 0 12px 34px rgba(28, 45, 78, .07);
       }
       html[data-theme='dark'] {
-        --bg: #16181d; --card: #1f2229; --line: #2e323b; --fg: #e6e8eb; --dim: #9aa2ad;
-        --ok: #4ade80; --warn: #fbbf24; --bad: #f87171; --accent: #22d3ee;
+        --bg: #111722; --card: #192231; --line: #2a374a; --fg: #e8eef8; --dim: #9aa9bd;
+        --ok: #4bd49c; --warn: #ffc45e; --bad: #ff7781; --accent: #89a8ff;
+        --soft: #23304a; --shadow: 0 16px 40px rgba(0, 0, 0, .22);
       }
       * { box-sizing: border-box; }
       /* 滚动条只留功能不留外观：页面和弹层都不显示，滚轮/触摸照常。 */
       html, dialog#detail { scrollbar-width: none; }
       html::-webkit-scrollbar, dialog#detail::-webkit-scrollbar { display: none; }
       body.locked { overflow: hidden; }
-      body { margin: 0; padding: 16px; background: var(--bg); color: var(--fg);
+      body { max-width: 1440px; margin: 0 auto; padding: 28px clamp(16px, 3vw, 42px) 48px;
+        background: var(--bg); color: var(--fg);
         font: 14px/1.6 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; }
-      .head { display: flex; align-items: center; justify-content: space-between; gap: 12px;
-        margin-bottom: 12px; }
-      h1 { font-size: 17px; margin: 0; }
-      h2 { font-size: 15px; margin: 22px 0 8px; }
-      .dot { flex: none; width: 10px; height: 10px; border-radius: 50%; background: var(--bad);
-        box-shadow: 0 0 0 3px rgba(220,38,38,.16); cursor: help; }
+      .head { display: flex; align-items: center; justify-content: space-between; gap: 16px;
+        margin-bottom: 18px; }
+      .brand { display: flex; align-items: center; gap: 13px; }
+      .brand-mark { display: grid; place-items: center; width: 42px; height: 42px; border-radius: 14px;
+        color: #fff; background: #00a1d6; box-shadow: 0 8px 18px rgba(0, 161, 214, .24); }
+      .brand-mark svg { width: 29px; height: 29px; }
+      .head-actions { display: flex; align-items: center; gap: 9px; }
+      .settings-trigger { display: inline-flex; align-items: center; gap: 7px; }
+      .settings-trigger svg { width: 16px; height: 16px; }
+      h1 { font-size: 19px; letter-spacing: -.02em; margin: 0; }
+      .subtitle { color: var(--dim); font-size: 12px; margin-top: 1px; }
+      .status { display: flex; align-items: center; gap: 9px; color: var(--dim); font-size: 12px;
+        padding: 8px 12px; border: 1px solid var(--line); border-radius: 999px; background: var(--card); }
+      h2 { font-size: 16px; letter-spacing: -.01em; margin: 28px 0 11px; }
+      .dot { flex: none; width: 9px; height: 9px; border-radius: 50%; background: var(--bad);
+        box-shadow: 0 0 0 3px rgba(220, 75, 85, .14); cursor: help; }
       .dot.ok { background: var(--ok); box-shadow: 0 0 0 3px rgba(22,163,74,.16); }
       .dot.run { background: var(--warn); box-shadow: 0 0 0 3px rgba(217,119,6,.2);
         animation: pulse 1.4s ease-in-out infinite; }
       @keyframes pulse { 50% { opacity: .3; } }
-      .bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 6px; }
-      button, select { padding: 6px 12px; border: 1px solid var(--line); border-radius: 8px;
-        background: var(--card); color: var(--fg); font: inherit; cursor: pointer; }
-      button:hover { border-color: var(--accent); }
-      button:disabled { opacity: .55; cursor: progress; }
-      .grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fill, minmax(268px, 1fr)); }
+      .hero { display: flex; align-items: center; justify-content: space-between; gap: 18px;
+        padding: 20px 22px; border: 1px solid var(--line); border-radius: 18px;
+        background: linear-gradient(115deg, var(--card), var(--soft)); box-shadow: var(--shadow); }
+      .hero-copy { min-width: 0; }
+      .hero-title { font-size: 16px; font-weight: 650; }
+      .hero-note { color: var(--dim); font-size: 12px; margin-top: 3px; }
+      .bar { display: flex; flex-wrap: wrap; gap: 9px; align-items: center; }
+      button, select { min-height: 38px; padding: 8px 13px; border: 1px solid var(--line); border-radius: 10px;
+        background: var(--card); color: var(--fg); font: inherit; cursor: pointer;
+        transition: border-color .18s ease, transform .18s ease, background .18s ease; }
+      button:hover, select:hover { border-color: var(--accent); transform: translateY(-1px); }
+      button:focus-visible, select:focus-visible, .card:focus-visible { outline: 3px solid color-mix(in srgb, var(--accent) 35%, transparent); outline-offset: 2px; }
+      button.primary { border-color: transparent; color: #fff; background: linear-gradient(135deg, #5279ef, #655bdc);
+        box-shadow: 0 7px 16px rgba(65, 105, 225, .2); font-weight: 600; }
+      button.primary:hover { filter: brightness(1.06); }
+      .filter { display: flex; align-items: center; gap: 8px; color: var(--dim); font-size: 12px; }
+      .refresh { width: 38px; padding: 0; font-size: 17px; }
+      .view-tabs { display: flex; gap: 4px; width: fit-content; padding: 4px;
+        margin: 2px 0 16px; border: 1px solid var(--line); border-radius: 12px; background: var(--card); }
+      .view-tab { min-height: 34px; padding: 6px 15px; border-color: transparent; background: transparent;
+        color: var(--dim); font-size: 13px; }
+      .view-tab:hover { transform: none; }
+      .view-tab.active { border-color: var(--line); background: var(--soft); color: var(--fg); font-weight: 600; }
+      .section-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+      .section-head h2 { margin: 0; }
+      .wall-toolbar { display: flex; align-items: center; gap: 8px; }
+      .wall-toolbar .filter { white-space: nowrap; }
+      .page-view[hidden] { display: none; }
+      .daily-report h2 { margin-top: 0; }
+      .grid { display: grid; gap: 16px; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); }
       .card { position: relative; background: var(--card); border: 1px solid var(--line);
-        border-radius: 12px; overflow: hidden; box-shadow: 0 1px 2px rgba(15,23,42,.06);
+        border-radius: 15px; overflow: hidden; box-shadow: 0 3px 12px rgba(15,23,42,.05);
         cursor: pointer; outline: none;
         transition: transform .22s cubic-bezier(.22,.68,.32,1), box-shadow .22s ease,
           border-color .22s ease; }
@@ -76,19 +113,77 @@
       .tier.可以看 { background: rgba(217,119,6,.9); color: #fff; }
       .tier.不值当 { background: rgba(107,114,128,.85); color: #fff; }
       pre.report, pre.log { background: var(--card); border: 1px solid var(--line);
-        border-radius: 10px; padding: 12px 14px; white-space: pre-wrap; word-break: break-word;
-        margin: 0; font-family: inherit; }
-      table { width: 100%; border-collapse: collapse; background: var(--card);
-        border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+        border-radius: 14px; padding: 18px 20px; white-space: pre-wrap; word-break: break-word;
+        margin: 0; font-family: inherit; box-shadow: var(--shadow); }
+      details.seen { border: 0; border-top: 1px solid var(--line); border-radius: 0; overflow: hidden;
+        background: transparent; box-shadow: none; }
+      details.seen summary { padding: 12px 4px; cursor: pointer; font-weight: 600; list-style: none;
+        background: transparent; }
+      details.seen summary::-webkit-details-marker { display: none; }
+      details.seen summary::after { content: '展开'; float: right; color: var(--dim); font-size: 12px; font-weight: 400; }
+      details.seen[open] summary::after { content: '收起'; }
+      details.seen #seen { padding: 0 0 12px; overflow-x: auto; background: transparent; }
+      table { width: 100%; border-collapse: collapse; }
       th, td { padding: 6px 10px; border-bottom: 1px solid var(--line); text-align: left;
         font-size: 12px; }
       th { color: var(--dim); font-weight: 500; background: rgba(127,127,127,.05); }
       tr:last-child td { border-bottom: 0; }
       .qr { display: flex; gap: 14px; align-items: flex-start; background: var(--card);
-        border: 1px solid var(--line); border-radius: 10px; padding: 12px; margin-bottom: 8px; }
+        border: 1px solid var(--line); border-radius: 14px; padding: 14px; margin: 12px 0; box-shadow: var(--shadow); }
       .qr img { width: 168px; height: 168px; image-rendering: pixelated; }
       .empty { color: var(--dim); padding: 14px; border: 1px dashed var(--line);
         border-radius: 10px; background: var(--card); }
+      dialog.settings { width: min(680px, calc(100vw - 28px)); max-height: 88vh; padding: 0;
+        border: 1px solid var(--line); border-radius: 18px; color: var(--fg); background: var(--bg);
+        box-shadow: 0 28px 80px rgba(10, 20, 40, .3); }
+      dialog.settings::backdrop { background: rgba(10, 17, 29, .58); backdrop-filter: blur(4px); }
+      .settings-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px;
+        padding: 20px 22px 14px; border-bottom: 1px solid var(--line); background: var(--card); }
+      .settings-head h2 { margin: 0; font-size: 18px; }
+      .settings-head p { margin: 3px 0 0; color: var(--dim); font-size: 12px; }
+      .icon-button { width: 36px; min-height: 36px; padding: 0; font-size: 20px; line-height: 1; }
+      .settings-body { padding: 18px 22px 22px; overflow: auto; max-height: calc(88vh - 136px); }
+      .settings-section { margin: 0 0 20px; }
+      .settings-section:last-child { margin-bottom: 0; }
+      .settings-section h3 { margin: 0 0 10px; font-size: 13px; }
+      .setting-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+      .setting-field { display: grid; gap: 5px; min-width: 0; }
+      .setting-field > span, .setting-label { color: var(--dim); font-size: 12px; }
+      .setting-field select, .setting-field input, .setting-field textarea { width: 100%; }
+      .setting-field textarea { min-height: 76px; resize: vertical; padding: 9px 11px;
+        border: 1px solid var(--line); border-radius: 10px; color: var(--fg); background: var(--card); font: inherit; }
+      .setting-help { color: var(--dim); font-size: 11px; }
+      .toggle-list { display: grid; gap: 9px; }
+      .toggle-row { display: flex; align-items: center; justify-content: space-between; gap: 14px;
+        padding: 10px 12px; border: 1px solid var(--line); border-radius: 11px; background: var(--card); }
+      .toggle-row strong { display: block; font-size: 12px; }
+      .toggle-row small { display: block; margin-top: 1px; color: var(--dim); font-size: 11px; }
+      .toggle-row input { width: 18px; height: 18px; accent-color: var(--accent); }
+      .settings-login { display: flex; align-items: center; justify-content: space-between; gap: 12px;
+        padding: 13px; border: 1px solid var(--line); border-radius: 12px; background: var(--card); }
+      .settings-login-copy { min-width: 0; }
+      .settings-login-copy strong { display: block; font-size: 13px; }
+      .settings-login-copy span { color: var(--dim); font-size: 11px; }
+      .settings-qr { display: flex; align-items: center; gap: 12px; margin-top: 10px; padding: 12px;
+        border: 1px solid var(--line); border-radius: 12px; background: var(--card); }
+      .settings-qr img { width: 132px; height: 132px; image-rendering: pixelated; }
+      .settings-foot { display: flex; justify-content: flex-end; gap: 9px; padding: 12px 22px;
+        border-top: 1px solid var(--line); background: var(--card); }
+      @media (max-width: 680px) {
+        body { padding: 18px 14px 34px; }
+        .head { align-items: flex-start; }
+        .subtitle { max-width: 210px; }
+        .hero { align-items: stretch; flex-direction: column; padding: 17px; }
+        .bar { width: 100%; }
+        .bar .primary { flex: 1; }
+        .section-head { align-items: flex-start; flex-direction: column; }
+        .wall-toolbar { width: 100%; }
+        .wall-toolbar .filter { margin-left: auto; }
+        .settings-trigger span { display: none; }
+        .setting-grid { grid-template-columns: 1fr; }
+        .settings-head, .settings-body { padding-left: 16px; padding-right: 16px; }
+        .settings-foot { padding-left: 16px; padding-right: 16px; }
+      }
       dialog#detail { border: 1px solid var(--line); border-radius: 12px; padding: 0; margin: auto;
         background: var(--card); color: var(--fg); width: min(780px, 92vw); max-height: 88vh; }
       dialog#detail[open] { overflow: auto; overscroll-behavior: contain; }
@@ -122,38 +217,101 @@
   </head>
   <body>
     <div class="head">
-      <h1>刷B站 · 值班面板</h1>
-      <span class="dot" id="dot" role="status" aria-label="插件状态"></span>
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <path d="M8 10.2 5.4 6.8M24 10.2l2.6-3.4" stroke="white" stroke-width="2.4" stroke-linecap="round"/>
+            <rect x="4.7" y="10" width="22.6" height="15.5" rx="5" fill="white"/>
+            <path d="M10.6 16v4M21.4 16v4" stroke="#00A1D6" stroke-width="2.4" stroke-linecap="round"/>
+            <path d="M8.1 27.2v2.1M23.9 27.2v2.1" stroke="white" stroke-width="2.2" stroke-linecap="round"/>
+          </svg>
+        </div>
+        <div><h1>刷B站</h1><div class="subtitle">把值得看的内容，整理成每天一份</div></div>
+      </div>
+      <div class="head-actions">
+        <div class="status"><span class="dot" id="dot" role="status" aria-label="插件状态"></span><span id="status-label">正在连接</span></div>
+        <button class="settings-trigger" id="btn-settings" aria-label="打开设置" title="打开设置">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 8.2a3.8 3.8 0 1 0 0 7.6 3.8 3.8 0 0 0 0-7.6Z"/>
+            <path d="m19.4 13.5 1.1.9-1.5 2.6-1.4-.5a7.9 7.9 0 0 1-1.5.9l-.2 1.5h-3l-.4-1.5a7.7 7.7 0 0 1-1.6-.9l-1.4.5L8 14.4l1.1-.9a7.7 7.7 0 0 1 0-1.8L8 10.8l1.5-2.6 1.4.5a7.7 7.7 0 0 1 1.6-.9l.3-1.5h3l.3 1.5a7.9 7.9 0 0 1 1.5.9l1.4-.5 1.5 2.6-1.1.9a7.7 7.7 0 0 1 0 1.8Z"/>
+          </svg><span>设置</span>
+        </button>
+      </div>
     </div>
-    <div class="bar">
-      <button id="btn-run">现在跑一轮</button>
-      <button id="btn-login">扫码登录</button>
-      <button id="btn-check">测一下</button>
-      <button id="btn-recheck">复核评论</button>
-      <label class="muted">视频墙
-        <select id="days">
-          <option value="1">今天</option>
-          <option value="3" selected>近 3 天</option>
-          <option value="7">近 7 天</option>
-          <option value="30">近 30 天</option>
-        </select>
-      </label>
-      <button id="btn-refresh">刷新</button>
-    </div>
-    <div class="qr" id="qr" hidden></div>
     <div id="runlog"></div>
 
-    <h2>视频墙</h2>
-    <div class="grid" id="wall"></div>
+    <nav class="view-tabs" aria-label="面板页面切换">
+      <button class="view-tab active" id="tab-home" aria-current="page">首页</button>
+      <button class="view-tab" id="tab-report">今日日报</button>
+    </nav>
 
-    <h2>今日日报</h2>
-    <pre class="report" id="report">加载中…</pre>
+    <section class="page-view" id="home-view">
+      <div class="section-head">
+        <h2>精选视频</h2>
+        <div class="wall-toolbar">
+          <label class="filter" for="days">视频墙
+            <select id="days" aria-label="视频墙时间范围">
+              <option value="1">今天</option>
+              <option value="3" selected>近 3 天</option>
+              <option value="7">近 7 天</option>
+              <option value="30">近 30 天</option>
+            </select>
+          </label>
+          <button class="refresh" id="btn-refresh" aria-label="刷新面板" title="刷新面板">↻</button>
+        </div>
+      </div>
+      <div class="grid" id="wall"></div>
 
-    <h2>判重表（最近 40 条）</h2>
-    <div id="seen"></div>
+      <details class="seen" style="margin-top: 20px">
+        <summary>最近看过的视频</summary>
+        <div id="seen"></div>
+      </details>
+    </section>
 
-    <h2 id="check-h" hidden>自检输出</h2>
-    <pre class="log" id="check" hidden></pre>
+    <section class="page-view daily-report" id="report-view" hidden>
+      <h2>今日日报</h2>
+      <pre class="report" id="report">加载中…</pre>
+    </section>
+
+    <dialog class="settings" id="settings-dialog" aria-labelledby="settings-title">
+      <div class="settings-head">
+        <div><h2 id="settings-title">值班设置</h2><p>调整模型、片源和自动值班；设置会保存到 AstrBot 插件配置。</p></div>
+        <button class="icon-button" id="settings-close" aria-label="关闭设置">×</button>
+      </div>
+      <div class="settings-body">
+        <section class="settings-section">
+          <h3>B站账号</h3>
+          <div class="settings-login">
+            <div class="settings-login-copy"><strong id="settings-login-state">读取登录状态…</strong><span>扫码后即可使用字幕、评论等需登录的能力。</span></div>
+            <button id="settings-login-button">扫码登录</button>
+          </div>
+          <div class="settings-qr" id="settings-qr" hidden></div>
+        </section>
+        <section class="settings-section">
+          <h3>模型</h3>
+          <div class="setting-grid">
+            <label class="setting-field"><span>值班对话模型</span><select id="setting-provider"></select><small class="setting-help">留空时跟随会话模型或使用默认可用模型。</small></label>
+            <label class="setting-field"><span>看图模型</span><select id="setting-vision"></select><small class="setting-help">值班模型不支持看图时，用此模型转述封面/画面。</small></label>
+            <label class="setting-field"><span>语音转写模型</span><select id="setting-stt"></select><small class="setting-help">没有字幕且开启转写时使用。</small></label>
+          </div>
+        </section>
+        <section class="settings-section">
+          <h3>片源与自动值班</h3>
+          <label class="setting-field"><span>搜索关键词（每行一个）</span><textarea id="setting-keywords" placeholder="留空时使用首页推荐流"></textarea></label>
+          <div class="setting-grid" style="margin-top:12px">
+            <label class="setting-field"><span>谷时窗口（北京时间）</span><input id="setting-windows" type="text" placeholder="12:00-14:00,18:00-09:00"><small class="setting-help">逗号分隔，支持跨零点。</small></label>
+          </div>
+          <div class="toggle-list" style="margin-top:12px">
+            <label class="toggle-row"><span><strong>谷时自动值班</strong><small>在上方窗口内自动运行；默认关闭。</small></span><input id="setting-auto" type="checkbox"></label>
+            <label class="toggle-row"><span><strong>使用首页推荐流</strong><small>开启后以账号首页推荐作为候选来源。</small></span><input id="setting-recommend" type="checkbox"></label>
+            <label class="toggle-row"><span><strong>允许查看画面</strong><small>可使用封面和视频抽帧辅助判断。</small></span><input id="setting-vision-enabled" type="checkbox"></label>
+            <label class="toggle-row"><span><strong>允许语音转写</strong><small>无字幕时尝试使用上方 STT 模型，可能增加耗时与费用。</small></span><input id="setting-transcribe" type="checkbox"></label>
+          </div>
+        </section>
+        <div class="empty" id="settings-message" role="status" hidden></div>
+      </div>
+      <div class="settings-foot"><button id="settings-cancel">取消</button><button class="primary" id="settings-save">保存设置</button></div>
+    </dialog>
 
     <dialog id="detail">
       <div class="dhead">
@@ -180,8 +338,13 @@
         const gap = st.next_gap;
         const next = st.in_window ? '现在就在谷时' : (gap < 0 ? '没配窗口' : `下个谷时约 ${gap} 分`);
         dot.className = 'dot' + (st.running ? ' run' : (st.logged_in ? ' ok' : ''));
+        $('status-label').textContent = st.running ? '值班进行中' : (st.logged_in ? 'B站已连接' : '等待登录');
+        $('hero-note').textContent = st.running
+          ? '模型正在筛选视频并整理日报，完成后内容会自动更新。'
+          : (st.logged_in ? `今日已推荐 ${st.quota_used}/${st.quota} 条 · ${st.auto_round ? `自动值班已开启（${next}）` : '自动值班未开启'}`
+            : '先在聊天中发送 /刷B站 登录，再回来开始一轮视频筛选。');
         dot.title = [
-          st.logged_in ? `登录 uid ${st.uid}` : '未登录（点「扫码登录」）',
+          st.logged_in ? `登录 uid ${st.uid}` : '未登录（请在聊天中发送 /刷B站 登录）',
           `今日 ${st.quota_used}/${st.quota}`,
           `近 14 天判过 ${st.seen_count} 只`,
           `自动跑 ${st.auto_round ? '开' : '关'}（${next}）`,
@@ -195,10 +358,6 @@
         ].filter(Boolean).join('\n');
         $('btn-run').disabled = !!st.running;
         $('btn-run').textContent = st.running ? '跑着…（几分钟）' : '现在跑一轮';
-        $('btn-recheck').disabled = !!st.running || !st.comments_today;
-        $('btn-recheck').title = st.comments_today
-          ? `复核今天发出去的 ${st.comments_today} 条评论`
-          : '今天没有已发出的评论可复核';
       }
 
       async function loadStatus() {
@@ -348,6 +507,140 @@
         await Promise.all([loadStatus(), loadReport(), loadWall(), loadSeen()]);
       }
 
+      function showView(name) {
+        const reportView = name === 'report';
+        $('home-view').hidden = reportView;
+        $('report-view').hidden = !reportView;
+        $('tab-home').classList.toggle('active', !reportView);
+        $('tab-report').classList.toggle('active', reportView);
+        if (reportView) $('tab-report').setAttribute('aria-current', 'page');
+        else $('tab-report').removeAttribute('aria-current');
+        if (!reportView) $('tab-home').setAttribute('aria-current', 'page');
+        else $('tab-home').removeAttribute('aria-current');
+      }
+      $('tab-home').onclick = () => showView('home');
+      $('tab-report').onclick = () => showView('report');
+
+      const settingsDialog = $('settings-dialog');
+      let settingsSnapshot = {};
+      let settingsQrTimer = null;
+      const optionMarkup = (items, selected, emptyLabel) => [
+        `<option value="">${esc(emptyLabel)}</option>`,
+        ...items.map((item) => `<option value="${esc(item.id)}"${item.id === selected ? ' selected' : ''}>${esc(item.name)} · ${esc(item.id)}</option>`),
+      ].join('');
+      function settingsMessage(text, error = false) {
+        const box = $('settings-message');
+        box.hidden = !text;
+        box.textContent = text || '';
+        box.style.borderColor = error ? 'var(--bad)' : 'var(--line)';
+      }
+      async function loadSettings() {
+        settingsMessage('');
+        $('settings-save').disabled = true;
+        try {
+          const data = await get('settings');
+          settingsSnapshot = data.values || {};
+          $('setting-provider').innerHTML = optionMarkup(data.providers || [], settingsSnapshot.providerId || '', '跟随会话 / 默认模型');
+          $('setting-vision').innerHTML = optionMarkup(data.providers || [], settingsSnapshot.visionProviderId || '', '不使用看图模型');
+          $('setting-stt').innerHTML = optionMarkup(data.stt_providers || [], settingsSnapshot.sttProviderId || '', '不使用 STT 模型');
+          $('setting-auto').checked = !!settingsSnapshot.autoRound;
+          $('setting-recommend').checked = settingsSnapshot.useRecommend !== false;
+          $('setting-vision-enabled').checked = settingsSnapshot.visionEnabled !== false;
+          $('setting-transcribe').checked = !!settingsSnapshot.transcribe;
+          $('setting-windows').value = settingsSnapshot.windows || '12:00-14:00,18:00-09:00';
+          $('setting-keywords').value = Array.isArray(settingsSnapshot.keywords) ? settingsSnapshot.keywords.join('\n') : '';
+          $('settings-login-state').textContent = data.logged_in ? 'B站已登录' : '尚未登录 B站';
+          if (!(data.stt_providers || []).length) $('setting-stt').disabled = true;
+          else $('setting-stt').disabled = false;
+        } catch (e) {
+          settingsMessage('设置读取失败：' + e, true);
+        } finally {
+          $('settings-save').disabled = false;
+        }
+      }
+      $('btn-settings').onclick = async () => {
+        settingsDialog.showModal();
+        await loadSettings();
+      };
+      $('settings-close').onclick = $('settings-cancel').onclick = () => settingsDialog.close();
+      settingsDialog.addEventListener('click', (event) => {
+        if (event.target === settingsDialog) settingsDialog.close();
+      });
+      $('settings-save').onclick = async () => {
+        const settings = {
+          providerId: $('setting-provider').value,
+          visionProviderId: $('setting-vision').value,
+          sttProviderId: $('setting-stt').value,
+          autoRound: $('setting-auto').checked,
+          useRecommend: $('setting-recommend').checked,
+          visionEnabled: $('setting-vision-enabled').checked,
+          transcribe: $('setting-transcribe').checked,
+          windows: $('setting-windows').value.trim(),
+          keywords: $('setting-keywords').value.split(/\r?\n/).map((x) => x.trim()).filter(Boolean),
+        };
+        const button = $('settings-save');
+        if ($('setting-stt').disabled) delete settings.sttProviderId;
+        button.disabled = true;
+        button.textContent = '保存中…';
+        try {
+          const result = await post('settings', { settings });
+          if (result?.ok === false || result?.success === false || result?.error) {
+            throw new Error(result.error || result.message || 'AstrBot 未接受该设置');
+          }
+          settingsMessage('设置已保存。下一轮值班将使用新配置。');
+          await loadStatus();
+        } catch (e) {
+          settingsMessage('保存失败：' + e, true);
+        } finally {
+          button.disabled = false;
+          button.textContent = '保存设置';
+        }
+      };
+      $('settings-login-button').onclick = async () => {
+        const box = $('settings-qr');
+        box.hidden = false;
+        box.innerHTML = '<span class="muted">正在生成二维码…</span>';
+        let data;
+        try { data = await post('login/start'); }
+        catch (e) { box.textContent = '二维码生成失败：' + e; return; }
+        if (data.status === 'already_logged_in') {
+          box.textContent = '已经登录，无需重复扫码。';
+          $('settings-login-state').textContent = 'B站已登录';
+          return;
+        }
+        if (data.status !== 'qrcode_ready') {
+          box.textContent = data.message || '二维码生成失败。';
+          return;
+        }
+        box.innerHTML = `${data.qrcode_data ? `<img src="${data.qrcode_data}" alt="B站登录二维码">` : ''}<span class="muted" id="settings-qr-state">请使用手机 B站 App 扫码并确认…</span>`;
+        if (settingsQrTimer) clearInterval(settingsQrTimer);
+        let attempts = 0;
+        settingsQrTimer = setInterval(async () => {
+          try {
+            const result = await get('login/poll');
+            attempts += 1;
+            const state = $('settings-qr-state');
+            if (result.status === 'done' || result.status === 'already_logged_in') {
+              clearInterval(settingsQrTimer); settingsQrTimer = null;
+              if (state) state.textContent = `登录成功${result.uname ? `：${result.uname}` : ''}`;
+              $('settings-login-state').textContent = `B站已登录${result.uid ? ` · UID ${result.uid}` : ''}`;
+              await loadStatus();
+            } else if (['timeout', 'failed', 'no_cookie'].includes(result.status) || attempts >= 70) {
+              clearInterval(settingsQrTimer); settingsQrTimer = null;
+              if (state) state.textContent = result.message || '二维码已超时，请重新扫码。';
+            } else if (state) {
+              state.textContent = result.message || '等待扫码并确认…';
+            }
+          } catch (e) {
+            const state = $('settings-qr-state');
+            if (state) state.textContent = `暂时无法查询登录状态：${e}`;
+          }
+        }, 3000);
+      };
+      settingsDialog.addEventListener('close', () => {
+        if (settingsQrTimer) { clearInterval(settingsQrTimer); settingsQrTimer = null; }
+      });
+
       let timer = null;
       function watchRun() {
         if (timer) clearInterval(timer);
@@ -373,60 +666,6 @@
       };
       $('days').onchange = loadWall;
       $('btn-refresh').onclick = refresh;
-      $('btn-check').onclick = async () => {
-        $('check-h').hidden = $('check').hidden = false;
-        $('check').textContent = '自检中（不花模型的钱）…';
-        try { $('check').textContent = (await get('selfcheck')).text; }
-        catch (e) { $('check').textContent = '自检失败：' + e; }
-      };
-
-      $('btn-recheck').onclick = async () => {
-        const b = $('btn-recheck');
-        b.disabled = true; b.textContent = '复核中…';
-        $('runlog').innerHTML = '<div class="empty">正在 B 站上逐条找今天发出去的评论（几条要十几秒）…</div>';
-        try {
-          const r = await post('recheck');
-          $('runlog').innerHTML = r.count
-            ? `<div class="empty">复核更新了 ${esc(r.count)} 条，看日报里的「评论复核」。</div>`
-            : `<div class="empty">${esc(r.reason || '没查到可复核的评论（已经确认过公开可见的不会重查）')}</div>`;
-          await loadReport();
-        } catch (e) {
-          $('runlog').innerHTML = `<div class="empty">复核失败：${esc(String(e))}</div>`;
-        }
-        b.textContent = '复核评论';
-        await loadStatus();
-      };
-
-      let qrTimer = null;
-      $('btn-login').onclick = async () => {
-        const box = $('qr');
-        box.hidden = false;
-        box.innerHTML = '<div class="muted">正在生成二维码…</div>';
-        let d;
-        try { d = await post('login/start'); } catch (e) { box.innerHTML = `<div class="muted">起不来：${esc(String(e))}</div>`; return; }
-        if (d.status === 'already_logged_in') { box.innerHTML = '<div class="muted">已经登录过了，不用重扫。</div>'; await loadStatus(); return; }
-        if (d.status !== 'qrcode_ready') { box.innerHTML = `<div class="muted">${esc(d.message || d.status || '登录没起来')}</div>`; return; }
-        box.innerHTML = `${d.qrcode_data ? `<img src="${d.qrcode_data}" alt="二维码">` : ''}
-          <div><div>手机 B 站 App 扫这个码（180 秒内），扫完点确认。</div>
-          <div class="muted" style="margin-top:6px">扫不了也可以直接打开：<a href="${esc(d.qrcode_url)}" target="_blank" rel="noreferrer">B 站登录链接</a></div>
-          <div class="muted" id="qrstate">等待扫码…</div></div>`;
-        if (qrTimer) clearInterval(qrTimer);
-        let n = 0;
-        qrTimer = setInterval(async () => {
-          const r = await get('login/poll');
-          if (qrTimer && ++n > 70) { clearInterval(qrTimer); qrTimer = null; $('qrstate').textContent = '等太久了，重新点扫码登录。'; return; }
-          if (r.status === 'done') {
-            clearInterval(qrTimer); qrTimer = null;
-            box.innerHTML = `<div class="muted">登录上了 ✓ ${esc(r.uname || '')} ${esc(r.uid || '')}</div>`;
-            await refresh();
-          } else if (['timeout', 'failed', 'no_cookie'].includes(r.status)) {
-            clearInterval(qrTimer); qrTimer = null;
-            box.innerHTML = `<div class="muted">${esc(r.message || r.status)}</div>`;
-          } else if ($('qrstate')) {
-            $('qrstate').textContent = r.message || r.status;
-          }
-        }, 3000);
-      };
 
       await refresh();
     </script>

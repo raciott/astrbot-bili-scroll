@@ -89,7 +89,7 @@ class BiliScroll(Star):
         self.config = config
         self._login_task: asyncio.Task | None = None
         self._round_task: asyncio.Task | None = None
-        self._panel = webapi.Panel(self, lambda: _cfg_dict(self.config))
+        self._panel = webapi.Panel(self, lambda: _cfg_dict(self.config), self.config)
 
     # ========== 跑一轮的唯一入口 ==========
 

@@ -34,12 +34,25 @@ from .store import (
 PLUGIN = "bili_scroll"
 IMG_DIR = HOME / "images"
 MAX_IMAGE = 2 * 1024 * 1024
+_PANEL_SETTINGS = (
+    "providerId", "visionProviderId", "sttProviderId", "autoRound", "windows",
+    "transcribe", "visionEnabled", "useRecommend", "keywords",
+)
 
 _BLOCK_RE = re.compile(r"(?m)^###\s+(BV[0-9A-Za-z]{5,})\s*(.*)$")
 _TIER_RE = re.compile(r"档位[^:：]{0,4}[:：]\s*\*{0,2}\s*(值得看|可以看|不值当)")
 _UP_RE = re.compile(r"UP\s*主?[^:：]{0,2}[:：]\s*([^\n|]{1,40})")
 _LABEL_RE = re.compile(r"^\*{0,2}\s*(UP\s*主?|档位|链接|播放量|时长|字幕|结论|理由|小结)[^:：]{0,4}[:：]")
 _DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_WINDOW_RE = re.compile(r"^(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})$")
+
+
+def _valid_window(part: str) -> bool:
+    match = _WINDOW_RE.fullmatch(part.strip())
+    if not match:
+        return False
+    sh, sm, eh, em = map(int, match.groups())
+    return sh < 24 and eh < 24 and sm < 60 and em < 60
 
 
 def _reco_blocks(text: str) -> list[dict]:
@@ -107,12 +120,52 @@ def _seen_rows(limit: int) -> list[dict]:
     return rows[:limit]
 
 
+def _provider_option(provider, fallback_id: str = "") -> dict | None:
+    config = getattr(provider, "provider_config", None)
+    config = config if isinstance(config, dict) else {}
+    config_id = config.get("id") or getattr(getattr(provider, "provider_config", None), "id", "")
+    config_name = config.get("name") or config.get("provider") or getattr(
+        getattr(provider, "provider_config", None), "name", "")
+    pid = str(config_id or getattr(provider, "id", "") or fallback_id or "").strip()
+    if not pid:
+        return None
+    name = str(config_name or getattr(provider, "name", "") or pid)
+    return {"id": pid, "name": name}
+
+
+def _chat_provider_options(ctx) -> list[dict]:
+    manager = getattr(ctx, "provider_manager", None)
+    instances = getattr(manager, "inst_map", {}) or {}
+    if not isinstance(instances, dict):
+        return []
+    out = []
+    for key, provider in instances.items():
+        option = _provider_option(provider, str(key))
+        if option:
+            out.append(option)
+    return out
+
+
+def _stt_provider_options(ctx) -> list[dict]:
+    try:
+        providers = ctx.get_all_stt_providers() or []
+    except Exception:  # noqa: BLE001 - 老版本没有 STT provider 列表
+        providers = []
+    out = []
+    for provider in providers:
+        option = _provider_option(provider)
+        if option:
+            out.append(option)
+    return out
+
+
 class Panel:
     """把手册里那些命令背后的数据开给页面；跑一轮用后台任务，别把 HTTP 请求挂住。"""
 
-    def __init__(self, star, cfg_of) -> None:
+    def __init__(self, star, cfg_of, config=None) -> None:
         self.star = star
         self.cfg_of = cfg_of
+        self.config = config if config is not None else getattr(star, "config", None)
         self.task: asyncio.Task | None = None
         self.last: dict = {}
 
@@ -135,6 +188,8 @@ class Panel:
             (f"/{PLUGIN}/seen", self.seen, ["GET"]),
             (f"/{PLUGIN}/image", self.image, ["GET"]),
             (f"/{PLUGIN}/run", self.run, ["POST"]),
+            (f"/{PLUGIN}/settings", self.settings, ["GET"]),
+            (f"/{PLUGIN}/settings", self.save_settings, ["POST"]),
             (f"/{PLUGIN}/login/start", self.login_start, ["POST"]),
             (f"/{PLUGIN}/login/poll", self.login_poll, ["GET"]),
             (f"/{PLUGIN}/selfcheck", self.selfcheck, ["GET"]),
@@ -211,6 +266,71 @@ class Panel:
     async def seen(self):
         limit = request.query.get("limit", 40, type=int)
         return json_response({"rows": _seen_rows(max(1, min(int(limit or 40), 300)))})
+
+    async def settings(self):
+        """面板只读取少量可安全编辑的设置，不把整个插件配置透给页面。"""
+        cfg = self.cfg_of()
+        providers = _chat_provider_options(self.star.context)
+        stt_providers = _stt_provider_options(self.star.context)
+        return json_response({
+            "values": {key: cfg.get(key) for key in _PANEL_SETTINGS},
+            "providers": providers,
+            "stt_providers": stt_providers,
+            "logged_in": status_snapshot()["logged_in"],
+        })
+
+    async def save_settings(self):
+        """仅允许更新明确列出的面板设置，并验证模型 ID。"""
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001 - request 解析失败按空请求处理
+            body = {}
+        data = body.get("settings") if isinstance(body, dict) else None
+        if not isinstance(data, dict):
+            return error_response("settings 必须是对象")
+        unknown = set(data) - set(_PANEL_SETTINGS)
+        if unknown:
+            return error_response("包含不允许修改的设置项")
+
+        chat_ids = {item["id"] for item in _chat_provider_options(self.star.context)}
+        stt_ids = {item["id"] for item in _stt_provider_options(self.star.context)}
+        clean = {}
+        try:
+            for key, value in data.items():
+                if key in {"providerId", "visionProviderId"}:
+                    value = str(value or "").strip()
+                    if value and value not in chat_ids:
+                        return error_response(f"{key} 不是当前可用的对话模型")
+                elif key == "sttProviderId":
+                    value = str(value or "").strip()
+                    if value and value not in stt_ids:
+                        return error_response("sttProviderId 不是当前可用的语音转写模型")
+                elif key in {"autoRound", "transcribe", "visionEnabled", "useRecommend"}:
+                    if not isinstance(value, bool):
+                        return error_response(f"{key} 必须是布尔值")
+                elif key == "windows":
+                    value = str(value or "").strip()
+                    windows = parse_windows(value)
+                    valid_parts = [part.strip() for part in value.split(",") if part.strip()]
+                    if (len(value) > 120 or not windows or len(windows) != len(valid_parts)
+                            or any(not _valid_window(part) for part in valid_parts)):
+                        return error_response("谷时窗口格式无效，例如 12:00-14:00,18:00-09:00")
+                elif key == "keywords":
+                    if not isinstance(value, list) or len(value) > 30:
+                        return error_response("关键词需要是最多 30 项的列表")
+                    value = [str(item).strip()[:80] for item in value if str(item).strip()]
+                clean[key] = value
+        except (TypeError, ValueError) as e:
+            return error_response(f"设置值无效：{e}")
+
+        try:
+            for key, value in clean.items():
+                self.config[key] = value
+            self.config.save_config()
+        except Exception as e:  # noqa: BLE001 - 保存失败向 UI 返回可读原因
+            logger.exception("[刷B站] WebUI 保存设置失败")
+            return error_response(f"保存失败：{type(e).__name__}: {e}")
+        return json_response({"ok": True, "values": clean})
 
     async def image(self):
         """只吐 images/ 下我们自己在的那批图，名字由 `_dump` 决定。"""
