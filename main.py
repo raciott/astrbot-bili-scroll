@@ -81,7 +81,7 @@ def _sub_of(text: str) -> str:
     return head[1].strip() if len(head) > 1 else ""
 
 
-@register("bili_scroll", "Harlan", "0.3.1",
+@register("bili_scroll", "Harlan", "0.3.2",
           "每天替你在 B 站值班：搜片、读字幕判断、写日报，可选评论并 @ 你。")
 class BiliScroll(Star):
     def __init__(self, context: Context, config=None) -> None:

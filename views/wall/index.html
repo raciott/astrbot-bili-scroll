@@ -49,7 +49,6 @@
         background: linear-gradient(115deg, var(--card), var(--soft)); box-shadow: var(--shadow); }
       .hero-copy { min-width: 0; }
       .hero-title { font-size: 16px; font-weight: 650; }
-      .hero-note { color: var(--dim); font-size: 12px; margin-top: 3px; }
       .bar { display: flex; flex-wrap: wrap; gap: 9px; align-items: center; }
       button, select { min-height: 38px; padding: 8px 13px; border: 1px solid var(--line); border-radius: 10px;
         background: var(--card); color: var(--fg); font: inherit; cursor: pointer;
@@ -184,10 +183,20 @@
         padding: 10px; border: 1px solid var(--line); border-radius: 12px; background: var(--card); }
       .window-time { display: grid; gap: 4px; }
       .window-time span { color: var(--dim); font-size: 10px; }
-      .window-time select { width: 100%; min-height: 38px; padding: 6px 30px 6px 9px;
-        appearance: none; border-radius: 9px; background-color: var(--bg);
-        background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath d='m2 4 4 4 4-4' fill='none' stroke='%23758198' stroke-width='1.5'/%3E%3C/svg%3E");
-        background-repeat: no-repeat; background-position: right 10px center; }
+      .time-picker { position: relative; }
+      .time-trigger { display: flex; align-items: center; justify-content: space-between; gap: 8px;
+        width: 100%; min-height: 38px; padding: 6px 10px; text-align: left; }
+      .time-trigger .time-chevron { color: var(--dim); transition: transform .18s ease; }
+      .time-picker.open .time-chevron { transform: rotate(180deg); }
+      .time-menu { position: absolute; z-index: 8; inset: calc(100% + 5px) 0 auto; display: none;
+        max-height: 190px; overflow-y: auto; overscroll-behavior: contain; padding: 5px;
+        border: 1px solid var(--line); border-radius: 10px; background: var(--card);
+        box-shadow: 0 12px 28px rgba(17, 29, 52, .2); }
+      .time-menu[hidden] { display: none !important; }
+      .time-picker.open .time-menu { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2px; }
+      .time-option { min-height: 32px; padding: 5px 8px; border: 0; background: transparent;
+        text-align: center; font-size: 12px; }
+      .time-option:hover, .time-option[aria-selected="true"] { background: var(--soft); transform: none; }
       .window-remove { width: 38px; min-height: 38px; padding: 0; color: var(--bad); }
       .window-add { justify-self: start; min-height: 34px; padding: 6px 10px; font-size: 12px; }
       .window-caption { color: var(--dim); font-size: 11px; }
@@ -385,10 +394,6 @@
         const next = st.in_window ? '现在就在谷时' : (gap < 0 ? '没配窗口' : `下个谷时约 ${gap} 分`);
         dot.className = 'dot' + (st.running ? ' run' : (st.logged_in ? ' ok' : ''));
         $('status-label').textContent = st.running ? '值班进行中' : (st.logged_in ? 'B站已连接' : '等待登录');
-        $('hero-note').textContent = st.running
-          ? '模型正在筛选视频并整理日报，完成后内容会自动更新。'
-          : (st.logged_in ? `今日已推荐 ${st.quota_used}/${st.quota} 条 · ${st.auto_round ? `自动值班已开启（${next}）` : '自动值班未开启'}`
-            : '先在聊天中发送 /刷B站 登录，再回来开始一轮视频筛选。');
         dot.title = [
           st.logged_in ? `登录 uid ${st.uid}` : '未登录（请在聊天中发送 /刷B站 登录）',
           `今日 ${st.quota_used}/${st.quota}`,
@@ -402,8 +407,6 @@
               : (st.last_result?.ok === false ? `上轮失败：${st.last_result.reason || '原因见日志'}`
                 : '上轮没跑')),
         ].filter(Boolean).join('\n');
-        $('btn-run').disabled = !!st.running;
-        $('btn-run').textContent = st.running ? '跑着…（几分钟）' : '现在跑一轮';
       }
 
       async function loadStatus() {
@@ -423,9 +426,6 @@
             debug('status.fallback.settings', { logged_in: loggedIn });
             $('status-label').textContent = loggedIn ? 'B站已连接' : '等待登录';
             $('dot').className = 'dot' + (loggedIn ? ' ok' : '');
-            $('hero-note').textContent = loggedIn
-              ? 'B站已登录。状态详情暂时不可用，可点刷新重试。'
-              : '先在聊天中发送 /刷B站 登录，再回来开始一轮视频筛选。';
           } catch (fallbackError) {
             debug('status.fallback.error', { name: fallbackError?.name, message: String(fallbackError), stack: fallbackError?.stack });
             $('status-label').textContent = '连接状态未知';
@@ -680,10 +680,42 @@
         windowRanges.forEach((range, index) => {
           const row = document.createElement('div');
           row.className = 'window-row';
-          const selectMarkup = (label, value, side) => `<label class="window-time"><span>${label}</span><select data-side="${side}" aria-label="第 ${index + 1} 段${label}">${timeOptions.map((time) => `<option value="${time}"${time === value ? ' selected' : ''}>${time}</option>`).join('')}</select></label>`;
-          row.innerHTML = selectMarkup('开始', range.start, 'start') + selectMarkup('结束', range.end, 'end') + `<button type="button" class="window-remove" aria-label="删除第 ${index + 1} 段时间">×</button>`;
-          row.querySelectorAll('select').forEach((select) => {
-            select.onchange = () => { range[select.dataset.side] = select.value; };
+          const pickerMarkup = (label, value, side) => `<div class="window-time"><span>${label}</span><div class="time-picker" data-side="${side}"><button type="button" class="time-trigger" aria-haspopup="listbox" aria-expanded="false"><span class="time-value">${value}</span><span class="time-chevron">⌄</span></button><div class="time-menu" role="listbox" hidden></div></div></div>`;
+          row.innerHTML = pickerMarkup('开始', range.start, 'start') + pickerMarkup('结束', range.end, 'end') + `<button type="button" class="window-remove" aria-label="删除第 ${index + 1} 段时间">×</button>`;
+          row.querySelectorAll('.time-picker').forEach((picker) => {
+            const trigger = picker.querySelector('.time-trigger');
+            const menu = picker.querySelector('.time-menu');
+            const side = picker.dataset.side;
+            menu.innerHTML = timeOptions.map((time) => `<button type="button" class="time-option" role="option" aria-selected="${time === range[side]}" data-time="${time}">${time}</button>`).join('');
+            menu.querySelectorAll('.time-option').forEach((option) => {
+              option.onclick = () => {
+                range[side] = option.dataset.time;
+                trigger.querySelector('.time-value').textContent = range[side];
+                menu.querySelectorAll('.time-option').forEach((item) => item.setAttribute('aria-selected', String(item === option)));
+                picker.classList.remove('open');
+                menu.hidden = true;
+                trigger.setAttribute('aria-expanded', 'false');
+              };
+            });
+            trigger.onclick = () => {
+              const opening = !picker.classList.contains('open');
+              row.querySelectorAll('.time-picker.open').forEach((other) => {
+                if (other === picker) return;
+                other.classList.remove('open');
+                other.querySelector('.time-menu').hidden = true;
+                other.querySelector('.time-trigger').setAttribute('aria-expanded', 'false');
+              });
+              picker.classList.toggle('open', opening);
+              menu.hidden = !opening;
+              trigger.setAttribute('aria-expanded', String(opening));
+              if (opening) menu.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' });
+            };
+            trigger.onkeydown = (event) => {
+              if (event.key !== 'Escape') return;
+              picker.classList.remove('open');
+              menu.hidden = true;
+              trigger.setAttribute('aria-expanded', 'false');
+            };
           });
           row.querySelector('.window-remove').onclick = () => {
             windowRanges.splice(index, 1);
@@ -867,34 +899,6 @@
         if (settingsQrTimer) { clearInterval(settingsQrTimer); settingsQrTimer = null; }
       });
 
-      let timer = null;
-      function watchRun() {
-        if (timer) clearInterval(timer);
-        timer = setInterval(async () => {
-          const st = await get('status');
-          paintStatus(st);
-          if (!st.running) {
-            clearInterval(timer); timer = null;
-            $('runlog').innerHTML = st.last_result?.ok
-              ? `<div class="empty">跑完了：${esc(st.last_result.seconds)}s｜判 ${esc(st.last_result.judged ?? '?')} 只｜` +
-                `推荐 ${esc(st.last_result.quota_used ?? '?')} 条｜投递 ${st.last_result.delivered ? '已发' : '没发'}</div>`
-              : `<div class="empty">这轮没跑成：${esc(st.last_result?.reason || '原因见日志')}</div>`;
-            await Promise.all([loadReport(), loadWall(), loadSeen()]);
-          }
-        }, 8000);
-      }
-
-      $('btn-run').onclick = async () => {
-        debug('run.request');
-        $('runlog').innerHTML = '<div class="empty">开始跑了，一轮大概几分钟，页面会自己刷新。</div>';
-        try {
-          const result = await post('run');
-          debug('run.response', { started: result?.started, reason: result?.reason });
-          if (result?.started === false) { $('runlog').textContent = result.reason || '这轮没有启动'; return; }
-        } catch (e) { debug('run.error', { name: e?.name, message: String(e), stack: e?.stack }); $('runlog').textContent = '起不来：' + e; return; }
-        watchRun();
-        await loadStatus();
-      };
       $('days').onchange = loadWall;
       $('btn-refresh').onclick = refresh;
 
