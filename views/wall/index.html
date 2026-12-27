@@ -17,8 +17,9 @@
       }
       * { box-sizing: border-box; }
       /* 滚动条只留功能不留外观：页面和弹层都不显示，滚轮/触摸照常。 */
-      html, dialog#detail { scrollbar-width: none; }
-      html::-webkit-scrollbar, dialog#detail::-webkit-scrollbar { display: none; }
+      html, body, dialog { scrollbar-width: none; }
+      html::-webkit-scrollbar, body::-webkit-scrollbar, dialog::-webkit-scrollbar,
+      .settings-body::-webkit-scrollbar { display: none; width: 0; height: 0; }
       body.locked { overflow: hidden; }
       body { max-width: 1440px; margin: 0 auto; padding: 28px clamp(16px, 3vw, 42px) 48px;
         background: var(--bg); color: var(--fg);
@@ -133,7 +134,8 @@
       .qr img { width: 168px; height: 168px; image-rendering: pixelated; }
       .empty { color: var(--dim); padding: 14px; border: 1px dashed var(--line);
         border-radius: 10px; background: var(--card); }
-      dialog.settings { width: min(680px, calc(100vw - 28px)); max-height: 88vh; padding: 0;
+      dialog.settings { width: min(680px, calc(100vw - 28px)); height: min(780px, 88vh); max-height: 88vh; padding: 0;
+        overflow: hidden;
         border: 1px solid var(--line); border-radius: 18px; color: var(--fg); background: var(--bg);
         box-shadow: 0 28px 80px rgba(10, 20, 40, .3); }
       dialog.settings::backdrop { background: rgba(10, 17, 29, .58); backdrop-filter: blur(4px); }
@@ -142,7 +144,8 @@
       .settings-head h2 { margin: 0; font-size: 18px; }
       .settings-head p { margin: 3px 0 0; color: var(--dim); font-size: 12px; }
       .icon-button { width: 36px; min-height: 36px; padding: 0; font-size: 20px; line-height: 1; }
-      .settings-body { padding: 18px 22px 22px; overflow: auto; max-height: calc(88vh - 136px); }
+      .settings-body { padding: 18px 22px 22px; overflow-y: auto; overflow-x: hidden;
+        height: calc(100% - 136px); scrollbar-width: none; -ms-overflow-style: none; }
       .settings-section { margin: 0 0 20px; }
       .settings-section:last-child { margin-bottom: 0; }
       .settings-section h3 { margin: 0 0 10px; font-size: 13px; }
@@ -362,7 +365,19 @@
 
       async function loadStatus() {
         try { paintStatus(await get('status')); }
-        catch (e) { $('dot').className = 'dot'; $('dot').title = '状态取不到：' + e; }
+        catch (e) {
+          $('dot').className = 'dot';
+          $('dot').title = '状态取不到：' + e;
+          try {
+            const fallback = await get('settings');
+            const loggedIn = !!fallback.logged_in;
+            $('status-label').textContent = loggedIn ? 'B站已连接' : '等待登录';
+            $('dot').className = 'dot' + (loggedIn ? ' ok' : '');
+            $('hero-note').textContent = loggedIn
+              ? 'B站已登录。状态详情暂时不可用，可点刷新重试。'
+              : '先在聊天中发送 /刷B站 登录，再回来开始一轮视频筛选。';
+          } catch { $('status-label').textContent = '连接状态未知'; }
+        }
       }
 
       async function loadReport() {

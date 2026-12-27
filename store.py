@@ -466,7 +466,9 @@ class RunLock:
 # ========== 状态快照（给 /刷B站 状态 和 WebUI 用） ==========
 
 def status_snapshot() -> dict:
-    cred_file = HOME / "bili_credential.json"
+    # bili_api 可能因 BILI_DATA_DIR 被单独指定而把凭证存到不同目录；
+    # 状态显示必须检查它实际使用的凭证路径，而不是账本目录下的同名文件。
+    cred_file = bili.CRED_FILE
     logged_in = False
     who = ""
     if cred_file.exists():
