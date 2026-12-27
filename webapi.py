@@ -168,6 +168,7 @@ class Panel:
         self.config = config if config is not None else getattr(star, "config", None)
         self.task: asyncio.Task | None = None
         self.last: dict = {}
+        self._last_login_state = ""
 
     def busy(self) -> bool:
         """面板要看得见的"有轮在跑" —— 包括定时器或聊天里手动起的那轮，不只是自己点的。"""
@@ -180,7 +181,7 @@ class Panel:
 
     def register(self) -> None:
         ctx = self.star.context
-        for route, handler, methods in (
+        routes = (
             (f"/{PLUGIN}/status", self.status, ["GET"]),
             (f"/{PLUGIN}/report", self.report, ["GET"]),
             (f"/{PLUGIN}/wall", self.wall, ["GET"]),
@@ -194,54 +195,72 @@ class Panel:
             (f"/{PLUGIN}/login/poll", self.login_poll, ["GET"]),
             (f"/{PLUGIN}/selfcheck", self.selfcheck, ["GET"]),
             (f"/{PLUGIN}/recheck", self.recheck, ["POST"]),
-        ):
+        )
+        for route, handler, methods in routes:
             ctx.register_web_api(route, handler, methods, "刷B站 WebUI")
+        logger.info("[刷B站][debug] 面板 API 注册完成 routes=%d config_available=%s",
+                    len(routes), self.config is not None)
 
     # ========== 只读 ==========
 
     async def status(self):
-        cfg = self.cfg_of()
-        snap = status_snapshot()
-        windows = parse_windows(cfg.get("windows") or "")
-        gap = next_window_gap(windows)
-        snap.update({
-            "quota": int(cfg.get("dailyQuota") or 3),
-            "auto_round": bool(cfg.get("autoRound")),
-            "enabled": bool(cfg.get("enabled")),
-            "in_window": in_window(beijing_now(), windows) if windows else False,
-            "next_gap": gap,
-            "last_round": last_round_day(),
-            "auto_comment": bool(cfg.get("autoComment")),
-            "fav_folder": int(cfg.get("favFolderId") or 0),
-            "comments_today": len(logged_comments()),
-            "dm_mode": cfg.get("dmMode") or "off",
-            "model": cfg.get("providerId") or "(跟会话走)",
-            "vision": cfg.get("visionProviderId") or "(不转述)",
-            "home": str(HOME),
-            "running": self.busy(),
-            "last_result": self.last,
-        })
+        started = dt.datetime.now()
+        try:
+            cfg = self.cfg_of()
+            snap = status_snapshot()
+            windows = parse_windows(cfg.get("windows") or "")
+            gap = next_window_gap(windows)
+            snap.update({
+                "quota": int(cfg.get("dailyQuota") or 3),
+                "auto_round": bool(cfg.get("autoRound")),
+                "enabled": bool(cfg.get("enabled")),
+                "in_window": in_window(beijing_now(), windows) if windows else False,
+                "next_gap": gap,
+                "last_round": last_round_day(),
+                "auto_comment": bool(cfg.get("autoComment")),
+                "fav_folder": int(cfg.get("favFolderId") or 0),
+                "comments_today": len(logged_comments()),
+                "dm_mode": cfg.get("dmMode") or "off",
+                "model": cfg.get("providerId") or "(跟会话走)",
+                "vision": cfg.get("visionProviderId") or "(不转述)",
+                "home": str(HOME),
+                "running": self.busy(),
+                "last_result": self.last,
+            })
+        except Exception:
+            logger.exception("[刷B站][debug] API status failed")
+            raise
+        logger.info("[刷B站][debug] API status ok logged_in=%s running=%s quota=%d report_chars=%d elapsed_ms=%d",
+                    snap["logged_in"], snap["running"], snap["quota_used"], snap["report_chars"],
+                    int((dt.datetime.now() - started).total_seconds() * 1000))
         return json_response(snap)
 
     async def report(self):
         day = str(request.query.get("day") or "").strip()
         if day and not _DAY_RE.match(day):
+            logger.warning("[刷B站][debug] API report rejected invalid day=%r", day[:32])
             return error_response("day 要写成 2026-12-21 这样")
         text = report_text(day or None)
+        logger.info("[刷B站][debug] API report ok day=%s chars=%d", day or day_key(), len(text))
         return json_response({"day": day or day_key(), "text": text,
                               "items": _reco_blocks(text)})
 
     async def wall(self):
         days = max(1, min(int(request.query.get("days", 3, type=int) or 3), 30))
         cards, taken = [], set()
-        now = beijing_now()
-        for i in range(days):
-            day = (now - dt.timedelta(days=i)).strftime("%Y-%m-%d")
-            for item in _reco_blocks(report_text(day)):
-                if item["bvid"] in taken:
-                    continue
-                taken.add(item["bvid"])
-                cards.append({**item, "day": day, "cover": _cover_of(item["bvid"])})
+        try:
+            now = beijing_now()
+            for i in range(days):
+                day = (now - dt.timedelta(days=i)).strftime("%Y-%m-%d")
+                for item in _reco_blocks(report_text(day)):
+                    if item["bvid"] in taken:
+                        continue
+                    taken.add(item["bvid"])
+                    cards.append({**item, "day": day, "cover": _cover_of(item["bvid"])})
+        except Exception:
+            logger.exception("[刷B站][debug] API wall failed days=%d", days)
+            raise
+        logger.info("[刷B站][debug] API wall ok days=%d cards=%d", days, len(cards))
         return json_response({"days": days, "cards": cards})
 
     async def reco(self):
@@ -269,14 +288,21 @@ class Panel:
 
     async def settings(self):
         """面板只读取少量可安全编辑的设置，不把整个插件配置透给页面。"""
-        cfg = self.cfg_of()
-        providers = _chat_provider_options(self.star.context)
-        stt_providers = _stt_provider_options(self.star.context)
+        try:
+            cfg = self.cfg_of()
+            providers = _chat_provider_options(self.star.context)
+            stt_providers = _stt_provider_options(self.star.context)
+            logged_in = status_snapshot()["logged_in"]
+        except Exception:
+            logger.exception("[刷B站][debug] API settings failed")
+            raise
+        logger.info("[刷B站][debug] API settings ok logged_in=%s chat_providers=%d stt_providers=%d",
+                    logged_in, len(providers), len(stt_providers))
         return json_response({
             "values": {key: cfg.get(key) for key in _PANEL_SETTINGS},
             "providers": providers,
             "stt_providers": stt_providers,
-            "logged_in": status_snapshot()["logged_in"],
+            "logged_in": logged_in,
         })
 
     async def save_settings(self):
@@ -287,9 +313,13 @@ class Panel:
             body = {}
         data = body.get("settings") if isinstance(body, dict) else None
         if not isinstance(data, dict):
+            logger.warning("[刷B站][debug] API settings.save rejected settings_type=%s",
+                           type(data).__name__)
             return error_response("settings 必须是对象")
         unknown = set(data) - set(_PANEL_SETTINGS)
         if unknown:
+            logger.warning("[刷B站][debug] API settings.save rejected unknown_keys=%s",
+                           ",".join(sorted(str(key)[:40] for key in unknown)[:8]))
             return error_response("包含不允许修改的设置项")
 
         chat_ids = {item["id"] for item in _chat_provider_options(self.star.context)}
@@ -321,6 +351,8 @@ class Panel:
                     value = [str(item).strip()[:80] for item in value if str(item).strip()]
                 clean[key] = value
         except (TypeError, ValueError) as e:
+            logger.warning("[刷B站][debug] API settings.save invalid value %s: %s",
+                           type(e).__name__, str(e)[:160])
             return error_response(f"设置值无效：{e}")
 
         try:
@@ -328,8 +360,9 @@ class Panel:
                 self.config[key] = value
             self.config.save_config()
         except Exception as e:  # noqa: BLE001 - 保存失败向 UI 返回可读原因
-            logger.exception("[刷B站] WebUI 保存设置失败")
+            logger.exception("[刷B站][debug] API settings.save failed keys=%s", ",".join(clean))
             return error_response(f"保存失败：{type(e).__name__}: {e}")
+        logger.info("[刷B站][debug] API settings.save ok keys=%s", ",".join(sorted(clean)))
         return json_response({"ok": True, "values": clean})
 
     async def image(self):
@@ -351,10 +384,12 @@ class Panel:
 
     async def run(self):
         if self.busy():
+            logger.warning("[刷B站][debug] API run rejected another round is running")
             return json_response({"started": False, "reason": "已经有一轮在跑"})
         cfg = self.cfg_of()
         self.last = {}
         self.task = asyncio.create_task(self._round(cfg))
+        logger.info("[刷B站][debug] API run accepted")
         return json_response({"started": True})
 
     async def _round(self, cfg) -> None:
@@ -366,14 +401,21 @@ class Panel:
         self.last = {k: v for k, v in res.items() if k != "report"}
         if self.last.get("report_chars") is None:
             self.last["report_chars"] = len(report_text())
+        logger.info("[刷B站][debug] API run finished ok=%s produced=%s seconds=%s reason=%s",
+                    res.get("ok"), res.get("produced"), res.get("seconds"),
+                    str(res.get("reason") or "")[:180])
 
     async def login_start(self):
+        logger.info("[刷B站][debug] API login.start requested")
         try:
             data = _as_dict(await _bili_login())
         except Exception as e:  # noqa: BLE001 - 连不上 B 站要说清出口，别只给个 :（
+            logger.exception("[刷B站][debug] API login.start failed")
             return json_response({"status": "failed",
                                   "message": f"{type(e).__name__}: {e or '（无详情）'}"})
         if not data or data.get("status") != "qrcode_ready":
+            logger.info("[刷B站][debug] API login.start result status=%s",
+                        (data or {}).get("status", "invalid_response"))
             return json_response(data or {"status": "failed", "message": "登录没起来"})
         png = HOME / "qrcode_login.png"
         try:
@@ -381,14 +423,22 @@ class Panel:
             data["qrcode_data"] = f"data:image/png;base64,{b64}"
         except OSError:
             data["qrcode_data"] = ""
+            logger.warning("[刷B站][debug] API login.start QR image file unavailable")
         data.pop("qrcode_image", None)
         data.pop("qrcode_terminal", None)
+        logger.info("[刷B站][debug] API login.start ok qr_image=%s", bool(data["qrcode_data"]))
         return json_response(data)
 
     async def login_poll(self):
         try:
-            return json_response(_as_dict(await _bili_login_check()) or {"status": "unknown"})
+            data = _as_dict(await _bili_login_check()) or {"status": "unknown"}
+            state = str(data.get("status") or "unknown")
+            if state != self._last_login_state:
+                logger.info("[刷B站][debug] API login.poll state=%s", state)
+                self._last_login_state = state
+            return json_response(data)
         except Exception as e:  # noqa: BLE001
+            logger.exception("[刷B站][debug] API login.poll failed")
             return json_response({"status": "scanning", "message": f"暂时问不到：{e}"})
 
     async def selfcheck(self):
